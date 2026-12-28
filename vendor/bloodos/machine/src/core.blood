@@ -108,12 +108,22 @@ priv fn attempt(mut b: Board, mut ram: [u8], mut fetch_tag: u64, mut fetch_off: 
 }
 
 priv fn run_until_output(mut b: Board, mut ram: [u8], mut remaining: u32) -> u32 {
+    run_until(mut b, mut ram, mut remaining, std.u64.MAX)
+}
+
+/// Like `run_until_output`, but a sleeping guest never skips past `deadline`.
+priv fn run_until(mut b: Board, mut ram: [u8], mut remaining: u32, deadline: u64) -> u32 {
     sync_irq(mut b.devices)
     let fetch_tag = 0u64
     let fetch_off = 0u64
     let last_i = b.cpu.instruction
     while remaining != 0 && b.cpu.stopped == 0 {
         if b.cpu.waiting {
+            if sleeps_past(b.devices, deadline) {
+                if b.devices.clock < deadline { b.devices.clock = deadline }
+                b.cpu.instruction = last_i
+                return 0
+            }
             if !wake(mut b.devices) {
                 b.cpu.instruction = last_i
                 return 1

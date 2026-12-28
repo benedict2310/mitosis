@@ -9,7 +9,7 @@
 #define PAGE ((size_t)4096)
 
 /* Exported by the vendored Blood interpreter. */
-extern uint32_t step(void *board, uint8_t *ram, size_t len, uint32_t budget);
+extern uint32_t step_until(void *board, uint8_t *ram, size_t len, uint64_t deadline);
 extern uint32_t rx(void *board, uint32_t byte);
 extern void boot(void *board, uint32_t entry);
 extern uint32_t load_kernel(uint8_t *ram, size_t len, const uint8_t *image, size_t image_len,
@@ -33,8 +33,8 @@ uint32_t guest_boot(uint64_t ram, void *board, const uint8_t *image, size_t imag
     return entry;
 }
 
-uint32_t guest_step(uint64_t ram, void *board, uint32_t budget) {
-    return step(board, at(ram), RAM, budget);
+uint32_t guest_step(uint64_t ram, void *board, uint64_t deadline) {
+    return step_until(board, at(ram), RAM, deadline);
 }
 
 uint32_t guest_rx(void *board, uint32_t byte) { return rx(board, byte); }

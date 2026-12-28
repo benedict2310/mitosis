@@ -1,0 +1,13 @@
+namespace machine
+
+test "a guest sleeping on a timer stops at the deadline, then wakes on time" {
+    let b = Board {}
+    let ram: Vec<u8> = Vec.filled(4096, 0)
+    b.cpu.waiting = true
+    b.devices = Devices { compare: 100, ctl: 1, pmr: 255, enabled: true, distributor: true, interface: true }
+    let budget = 10u32
+    assert run_until(mut b, mut ram[..], mut budget, 50) == 0
+    assert b.cpu.waiting && b.devices.clock == 50 && budget == 10
+    run_until(mut b, mut ram[..], mut budget, 200)
+    assert !b.cpu.waiting && b.devices.clock > 100
+}

@@ -7,3 +7,19 @@ pub fn clock(b: Board) -> u64 { b.devices.clock }
 pub fn idle_until(mut b: Board, at: u64) {
     if b.devices.clock < at { b.devices.clock = at }
 }
+
+priv fn sleeps_past(d: Devices, deadline: u64) -> bool {
+    armed(d) && !serial_pending(d) && d.compare > deadline
+}
+
+/// Like `step`, but stops when the guest clock reaches `deadline`, even while the guest sleeps.
+@export("step_until")
+pub fn step_until(mut b: Board, mut ram: [u8], deadline: u64) -> u32 {
+    if b.devices.clock >= deadline { return 0 }
+    let remaining = std.num.min(deadline - b.devices.clock, 1000000).to_u32()
+    let status = run_until(mut b, mut ram, mut remaining, deadline)
+    let output = b.devices.output
+    if output == 0 { return status }
+    b.devices.output = 0
+    0x100 | (output & 255)
+}
