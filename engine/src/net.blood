@@ -232,7 +232,10 @@ fn Node.handle(mut n: Node, role: Role, move f: Fields) -> Vec<u8>
         let app = f.blob()?
         f.end()?
         n.start(name, kernel[..], app[..])?
-        return []
+        // Without a copy, a machine is lost with its node.
+        return try { if n.find(name) is .Some(i) { n.save(i, 1)? }; [] } catch {
+            e => std.bytes.of_str("started, but not saved yet: ${e.text()}\n")
+        }
     }
     if kind == CONSOLE { f.end()?; return n.console(name)? }
     let text = f.blob()?
