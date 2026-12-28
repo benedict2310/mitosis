@@ -72,6 +72,8 @@ pub fn Directory.renew(mut d: Directory, run: u64, at: str, now: u64) -> Vec<Orp
         if now >= end { continue }
         live.insert(k, end)
         let address = d.nodes.get(k) ?? continue
+        // A restarted node has a new run at the same address.
+        if k != run && address == at { continue }
         nodes.insert(k, address.clone())
     }
     d.leases = live

@@ -340,3 +340,13 @@ test "a machine only moves to a live node" {
         }
     }
 }
+
+test "a restarted node is listed once" {
+    provide { std.sys.Host } {
+        let d = Directory.open("/tmp/mitosis-none-${std.sys.Clock.now()}", 0)?
+        let _ = d.renew(1, "a", 0)
+        let _ = d.renew(2, "b", 0)
+        let _ = d.renew(3, "a", 1)
+        assert d.addresses().len() == 2 && d.addresses().contains("a") && d.addresses().contains("b")
+    }
+}
