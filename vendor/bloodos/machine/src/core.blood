@@ -129,6 +129,8 @@ priv fn run_until(mut b: Board, mut ram: [u8], mut remaining: u32, deadline: u64
                 return 1
             }
             b.cpu.waiting = false
+            remaining = std.num.min(remaining.to_u64(), deadline - b.devices.clock).to_u32()
+            if remaining == 0 { break }
         }
         if (b.cpu.pstate & IRQ_MASK) == 0 && b.devices.clock >= b.devices.irq_at {
             let irq = pending(b.devices)
