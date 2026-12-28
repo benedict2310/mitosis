@@ -1,0 +1,9 @@
+namespace machine
+
+/// Guest instructions executed since boot, plus time skipped while idle.
+pub fn clock(b: Board) -> u64 { b.devices.clock }
+
+/// Lets time pass for an idle guest. Never moves the clock backwards.
+pub fn idle_until(mut b: Board, at: u64) {
+    if b.devices.clock < at { b.devices.clock = at }
+}

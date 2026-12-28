@@ -1,0 +1,99 @@
+namespace mitosis
+
+pub const PAGE: u64 = 4096
+pub const PAGES: u32 = 8192
+
+/// Host memory for guests, behind `c/guest.c`.
+pub extern service Guest {
+    fn map(fd: i32) -> u64 = "guest_map"
+    fn unmap(ram: u64) = "guest_unmap"
+    fn boot(ram: u64, mut board: machine.Board, image: [u8], record: [u8]) -> u32 = "guest_boot"
+    fn step(ram: u64, mut board: machine.Board, budget: u32) -> u32 = "guest_step"
+    fn rx(mut board: machine.Board, byte: u32) -> u32 = "guest_rx"
+    fn page(ram: u64, index: u32, mut out: [u8]) -> u32 = "guest_page"
+    fn file() -> i32 = "guest_file"
+    fn put_page(fd: i32, index: u32, page: [u8]) -> u32 = "guest_put_page"
+    fn close(fd: i32) = "guest_close"
+    fn board(board: machine.Board, mut out: [u8]) = "guest_board"
+}
+
+@derive(Copy, Eq, Show)
+pub enum EngineError { NoMemory, BadImage, InputRefused }
+
+/// One running guest. `stop` returns its memory.
+pub linear struct Machine {
+    priv board: machine.Board
+    priv ram: u64
+}
+
+/// A frozen guest that any number of machines can start from.
+pub linear struct Checkpoint {
+    priv board: machine.Board
+    priv fd: i32
+    pub pages: u32
+}
+
+/// Why a machine stopped running.
+@derive(Copy, Eq, Show)
+pub enum Halt { Idle, Reached, Limit, Stopped { code: u32 } }
+
+pub fn Machine.boot(image: [u8], record: [u8]) -> Machine needs { Guest } fails { EngineError } {
+    let ram = Guest.map(-1)
+    if ram == 0 { fail .NoMemory }
+    let board = machine.Board {}
+    if Guest.boot(ram, mut board, image, record) < 0x40000000 {
+        Guest.unmap(ram)
+        fail .BadImage
+    }
+    Machine { board, ram }
+}
+
+pub fn Machine.stop(move m: Machine) needs { Guest } {
+    match m { Machine { board: _, ram } => Guest.unmap(ram) }
+}
+
+pub fn Machine.clock(m: Machine) -> u64 { machine.clock(m.board) }
+
+/// Runs until the guest is idle, stops, or its clock reaches `until`. Console bytes go to `out`.
+pub fn Machine.run(mut m: Machine, until: u64, mut out: Vec<u8>) -> Halt needs { Guest } {
+    while true {
+        let now = machine.clock(m.board)
+        if now >= until { return .Reached }
+        let left = until - now
+        let budget: u32 = if left > 1000000 { 1000000 } else { left.to_u32() }
+        let r = Guest.step(m.ram, mut m.board, budget)
+        if r >= 256 { out.push((r & 255).to_u8()) }
+        else if r == 1 { return .Idle }
+        else if r != 0 { return .Stopped { code: r } }
+    }
+    .Limit
+}
+
+/// Delivers one serial byte at guest time `at`. An idle guest sleeps until then.
+pub fn Machine.deliver(mut m: Machine, at: u64, byte: u8) needs { Guest } fails { EngineError } {
+    machine.idle_until(mut m.board, at)
+    if Guest.rx(mut m.board, byte.to_u32()) != 1 { fail .InputRefused }
+}
+
+pub fn Machine.freeze(m: Machine) -> Checkpoint needs { Guest } fails { EngineError } {
+    let fd = Guest.file()
+    if fd < 0 { fail .NoMemory }
+    let page: Vec<u8> = Vec.filled(PAGE, 0)
+    let pages = 0u32
+    for i in 0..PAGES {
+        if Guest.page(m.ram, i, mut page[..]) == 0 { continue }
+        if Guest.put_page(fd, i, page[..]) == 0 { Guest.close(fd); fail .NoMemory }
+        pages += 1
+    }
+    Checkpoint { board: m.board.clone(), fd, pages }
+}
+
+pub fn Checkpoint.fork(c: Checkpoint) -> Machine needs { Guest } fails { EngineError } {
+    let ram = Guest.map(c.fd)
+    if ram == 0 { fail .NoMemory }
+    Machine { board: c.board.clone(), ram }
+}
+
+pub fn Checkpoint.close(move c: Checkpoint) needs { Guest } {
+    match c { Checkpoint { board: _, fd, pages: _ } => Guest.close(fd) }
+}

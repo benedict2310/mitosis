@@ -1,0 +1,10 @@
+Package {
+    name: "mitosis"
+    src: "src"
+    entry: "mitosis.main"
+    deps: [Dep { name: "machine", source: .Path { path: "../vendor/bloodos/machine" }, allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["guest_*"]
+        common: Link { c_sources: ["c/guest.c"] }
+    }
+}
