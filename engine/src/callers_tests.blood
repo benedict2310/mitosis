@@ -99,7 +99,7 @@ test "only nodes may send something as large as a machine" {
     assert opens(role_key(.Peer, "nodes"), MAX_FRAME)? && !opens(role_key(.Peer, "nodes"), MAX_FRAME + 1)?
 }
 
-test "a node still gets in when users hold every place" {
+test "users leave room for nodes, and callers without a key never displace them" {
     provide { std.sys.Host, std.os.Libc } {
         let listener = listen("127.0.0.1:0", false)?
         defer { std.sys.Net.close_quiet(move listener) }
@@ -115,7 +115,12 @@ test "a node still gets in when users hold every place" {
             users.push(move fd)
             for _ in 0..3u8 { assert !callers.whole_request(listener)? }
         }
-        assert callers.waiting.all({ w: Caller => w.role == .Some(.User) })
+        assert callers.users() == MAX_USERS && callers.waiting.len() == MAX_USERS
+        for _ in 0..MAX_CALLERS {
+            users.push(std.sys.Net.connect(to, .None)?)
+            assert !callers.whole_request(listener)?
+        }
+        assert callers.users() == MAX_USERS && callers.waiting.len() == MAX_CALLERS
         let node = std.sys.Net.connect(to, .None)?
         defer { std.sys.Net.close_quiet(move node) }
         std.sys.Net.send(node, seal(role_key(.Peer, "nodes"), "hello")[..])?

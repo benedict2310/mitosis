@@ -29,6 +29,8 @@ fn open_head(keys: Keys, head: [u8]) -> (Role, u64) fails { WireError } {
 /// Enough for a kernel and an application, the most a user sends.
 priv const MAX_USER_FRAME: u32 = 2 << 20
 priv const MAX_CALLERS: u64 = 64
+/// Leaves places that only nodes, and callers yet to prove a key, can hold.
+priv const MAX_USERS: u64 = 48
 priv const HEAD_TIMEOUT: u64 = 5000000000
 priv const BODY_TIMEOUT: u64 = 10000000000
 priv const LISTENER: u64 = 0
@@ -47,7 +49,8 @@ priv linear struct Caller {
 pub linear struct Request { pub fd: std.os.Fd, pub role: Role, pub fields: Fields }
 
 /// Everyone connecting to a server. None of them can hold the server up. One without a key
-/// costs it at most a frame head, and users cannot take the places of nodes.
+/// costs it at most a frame head and never takes the place of one with a key. Users cannot fill
+/// the places nodes need.
 pub linear struct Callers {
     priv poll: std.sys.Poller
     priv waiting: Vec<Caller>
@@ -67,13 +70,13 @@ priv fn Callers.drop_at(mut c: Callers, i: u64) needs { std.sys.Net } {
     }
 }
 
-/// Takes in a connection. When full, the one that has waited longest makes room, unless it is a node.
+/// Takes in a connection. When full, the one that has waited longest without a key makes room.
 priv fn Callers.admit(mut c: Callers, listener: std.os.Fd, now: u64)
     needs { std.sys.Poll, std.sys.Net, std.sys.Stdio }
 {
     let fd = next_caller(listener) ?? return
     if c.waiting.len() >= MAX_CALLERS {
-        match c.waiting.find_index({ w: Caller => w.role != .Some(.Peer) }) {
+        match c.waiting.find_index({ w: Caller => w.role is .None }) {
             .Some(i) => c.drop_at(i)
             .None => { std.sys.Net.close_quiet(move fd); return }
         }
@@ -84,6 +87,12 @@ priv fn Callers.admit(mut c: Callers, listener: std.os.Fd, now: u64)
         std.sys.IoError { kind, .. } => { note("could not watch a connection: $kind"); std.sys.Net.close_quiet(move fd); return }
     }
     c.waiting.push(Caller { fd, token, rx: std.bytes.Bytes.new(), role: .None, want: FRAME_HEAD, end: now + HEAD_TIMEOUT })
+}
+
+fn Callers.users(c: Callers) -> u64 {
+    let n = 0u64
+    for i in 0..c.waiting.len() { if c.waiting[i].role == .Some(.User) { n += 1 } }
+    n
 }
 
 /// Reads what has arrived. True once the request is whole.
@@ -123,7 +132,13 @@ pub fn Callers.next(mut c: Callers, listener: std.os.Fd, keys: Keys, until: u64)
             let whole = try { c.waiting[at].read(keys, now)? } catch {
                 why => { note("dropped a caller: ${why.text()}"); c.drop_at(at); continue }
             }
-            if !whole { continue }
+            if !whole {
+                if c.waiting[at].role == .Some(.User) && c.users() > MAX_USERS {
+                    note("dropped a caller: too many users")
+                    c.drop_at(at)
+                }
+                continue
+            }
             if c.waiting.try_remove(at) is .Some(caller) {
                 match caller { Caller { fd, rx, role, .. } => {
                     let body = rx.view_of()[FRAME_HEAD..rx.len()]
