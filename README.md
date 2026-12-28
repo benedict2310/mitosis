@@ -2,7 +2,7 @@
 
 A cluster that forks, moves and rewinds running [BloodOS](https://github.com/x-ryoppippi/bloodos) machines, written in [Blood](https://github.com/anomalyco/blood). The full plan is in [docs/design.md](docs/design.md).
 
-The fork engine (step 1) works, and a running machine can move between two nodes (step 2). The move has been tested between processes and between separate network stacks on one computer, not yet between two computers. Swarms across nodes and the control plane are not built yet.
+The fork engine (step 1) works, and a running machine can move between two nodes (step 2). The move has been tested between two computers, from a Mac to a Linux VM. Swarms across nodes and the control plane are not built yet.
 
 ## Try it
 
