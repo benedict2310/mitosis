@@ -3,48 +3,112 @@ namespace mitosis
 /// Explores every order of events for one machine, two nodes and one directory.
 /// A sent message stays in the network for ever, so it can arrive late, repeatedly or never.
 /// A restarted node forgets everything and gets a new run number.
+/// Time passes in ticks, at any moment. A lease lasts `TERM` ticks, and an answer remembers how
+/// many ticks ago its request was sent. Requests count as sent when they arrive: one that was slow
+/// to arrive only makes the node stop sooner.
 priv const LAST_EPOCH: u64 = 3
+priv const TERM: u64 = 2
 
 @derive(Copy, Eq, Show)
-priv enum Bug { None, ResumeWithoutClaim, RestartKeepsRun, ForgetsEpoch, RunsWhenReady }
+priv enum Bug {
+    None, ResumeWithoutClaim, RestartKeepsRun, ForgetsEpoch, RunsWhenReady,
+    ReplacesLeasedOwner, LapseUnnoticed, LateGrantCounts, LateRenewalCounts, GrantLeavesLease, DirectoryForgetsLeases,
+}
 
-@derive(Copy, Eq, Ord, Hash)
+/// Sets of messages, one bit for each run and starting epoch, and for a grant its age, by whether it replaces a silent owner.
+@derive(Eq, Ord, Hash)
 priv struct World {
     priv owner: Owner
-    priv a: Hold
-    priv b: Hold
-    priv a_run: u64
-    priv b_run: u64
+    priv holds: [Hold; 2]
+    priv runs: [u64; 2]
+    /// Ticks left on the owner's lease, as the directory sees it. No other lease matters, because
+    /// whoever becomes the owner gets a new one.
+    priv lease: u64
+    /// Ticks left on each node's lease, as the node sees it.
+    priv left: [u64; 2]
     priv offers: u64
-    priv claims: u64
-    priv grants: u64
-    priv refusals: u64
+    priv claims: [u64; 2]
+    priv grants: [u64; 2]
+    /// Answers to renewals, one bit for each age.
+    priv renewals: [u64; 2]
+    priv restarts: u64
 }
 
 @derive(Copy, Eq, Ord, Hash, Show)
 priv enum Act {
-    Create { node: u8 }
-    Pause { node: u8 }
-    Offer { node: u8 }
-    Deliver { node: u8, from: u64 }
-    Claim { node: u8 }
-    Decide { run: u64, from: u64 }
-    Grant { node: u8, from: u64 }
-    Refuse { node: u8, from: u64 }
-    Restart { node: u8 }
-    Resume { node: u8 }
+    Create { node: u64 }
+    Pause { node: u64 }
+    Offer { node: u64 }
+    Deliver { node: u64, from: u64 }
+    Adopt { node: u64, from: u64 }
+    Claim { node: u64 }
+    Decide { run: u64, from: u64, replace: u64 }
+    Grant { node: u64, from: u64, age: u64, replace: u64 }
+    Refuse { node: u64, from: u64 }
+    Renew { node: u64 }
+    Renewed { node: u64, age: u64 }
+    Tick
+    Restart { node: u64 }
+    RestartDirectory
+    Resume { node: u64 }
 }
 
 @derive(Copy)
 priv struct MoveModel { priv bug: Bug }
 
-priv fn World.hold(w: World, node: u8) -> Hold { if node == 0 { w.a } else { w.b } }
-priv fn World.run_of(w: World, node: u8) -> u64 { if node == 0 { w.a_run } else { w.b_run } }
-priv fn World.set(mut w: World, node: u8, h: Hold) { if node == 0 { w.a = h } else { w.b = h } }
-priv fn claim_bit(run: u64, from: u64) -> u64 { 1u64 << (run * 8 + from) }
-priv fn run_bits(run: u64) -> u64 { 255u64 << (run * 8) }
+priv fn claim_bit(run: u64, from: u64) -> u64 { 1u64 << ((run - 1) * LAST_EPOCH + from) }
+priv fn grant_bit(run: u64, from: u64, age: u64) -> u64 { 1u64 << (((run - 1) * LAST_EPOCH + from) * (TERM + 1) + age) }
 priv fn paused_at(h: Hold) -> Option<u64> { if h is .Paused { epoch } { .Some(epoch) } else { .None } }
-priv fn running(h: Hold) -> bool { h is .Running { .. } }
+priv fn kind_of(h: Hold) -> u64 { if h is .Spare { .. } { 1 } else { 0 } }
+priv fn newest(h: Hold) -> u64 {
+    match h { .Gone { epoch } | .Running { epoch } | .Paused { epoch } | .Ready { epoch } | .Spare { epoch } => epoch }
+}
+
+/// A guest executes only here: it is held as running and the node's lease has not ended.
+priv fn World.executes(w: World, node: u64) -> bool { w.holds[node] is .Running { .. } && w.left[node] > 0 }
+
+/// Moves every message in a set to its next age. Nodes ignore answers from `TERM`
+/// ticks on, so those are only kept for a rule set that wrongly uses them.
+priv fn older(set: u64, runs: u64, keep_late: bool) -> u64 {
+    let out = 0u64
+    for slot in 0..runs {
+        let ages = (set >> (slot * (TERM + 1))) & 7
+        let next = ((ages << 1) | (ages & 4)) & 7
+        out |= (if keep_late { next } else { next & 3 }) << (slot * (TERM + 1))
+    }
+    out
+}
+
+/// The youngest of several equal answers allows everything the others do.
+priv fn youngest(ages: u64) -> u64 { if ages == 0 { 0 } else { ages & ~(ages - 1) } }
+
+/// No offer from before this epoch can be accepted again without a restart.
+priv fn floor(h: Hold) -> u64 { if h is .Spare { epoch } { epoch - 1 } else { newest(h) } }
+
+/// Forgets messages that add nothing, so that fewer states look different. This leans on epochs
+/// only going up, so broken rules are explored without it.
+priv fn World.tidy(mut w: World) {
+    for node in 0..2u64 { w.renewals[node] = youngest(w.renewals[node]) }
+    if w.restarts > 0 {
+        let seen = std.num.min(floor(w.holds[0]), floor(w.holds[1]))
+        w.offers = (w.offers >> seen) << seen
+    }
+    for run in 1..5u64 {
+        let live = w.runs[0] == run || w.runs[1] == run
+        for from in 0..LAST_EPOCH {
+            let claim = claim_bit(run, from)
+            let grants = grant_bit(run, from, 0) * 7
+            let passed = !live || newest(w.holds[(run - 1) % 2]) > from
+            for kind in 0..2u64 {
+                w.grants[kind] = (w.grants[kind] & ~grants) | youngest(w.grants[kind] & grants)
+                if passed {
+                    w.grants[kind] &= ~grants
+                    if w.owner.epoch > from && w.owner != (Owner { run, epoch: from + 1 }) { w.claims[kind] &= ~claim }
+                }
+            }
+        }
+    }
+}
 
 impl verify.Named<Act> for MoveModel {
     fn action_name(_m: Self, a: Act) -> str { std.text.show(a) }
@@ -53,101 +117,119 @@ impl verify.Named<Act> for MoveModel {
 impl verify.Model<World, Act> for MoveModel {
     fn init(_m: Self, mut out: Vec<World>) {
         out.push(World {
-            owner: UNOWNED, a: .Gone { epoch: 0 }, b: .Gone { epoch: 0 },
-            a_run: 1, b_run: 2, offers: 0, claims: 0, grants: 0, refusals: 0,
+            owner: UNOWNED, holds: [Hold.Gone { epoch: 0 }; 2], runs: [1, 2], lease: 0, left: [0; 2],
+            offers: 0, claims: [0; 2], grants: [0; 2], renewals: [0; 2], restarts: 0,
         })
     }
 
     fn actions(m: Self, s: World, mut out: Vec<Act>) {
-        let all: Vec<Act> = []
-        for node in 0..2u8 {
+        let all: Vec<Act> = [.Tick, .RestartDirectory]
+        for node in 0..2u64 {
             all.push(.Create { node })
             all.push(.Pause { node })
             all.push(.Offer { node })
             all.push(.Claim { node })
+            all.push(.Renew { node })
             all.push(.Restart { node })
             all.push(.Resume { node })
+            for age in 0..TERM + 1 { all.push(.Renewed { node, age }) }
             for from in 0..LAST_EPOCH {
                 all.push(.Deliver { node, from })
-                all.push(.Grant { node, from })
+                all.push(.Adopt { node, from })
                 all.push(.Refuse { node, from })
+                for replace in 0..2u64 {
+                    for age in 0..TERM + 1 { all.push(.Grant { node, from, age, replace }) }
+                }
             }
         }
-        for run in 1..5u64 { for from in 0..LAST_EPOCH { all.push(.Decide { run, from }) } }
+        for run in 1..5u64 { for from in 0..LAST_EPOCH { for replace in 0..2u64 { all.push(.Decide { run, from, replace }) } } }
         for a in all { if verify.Model.step(m, s, a) is .Some(_) { out.push(a) } }
     }
 
     fn step(m: Self, s: World, a: Act) -> Option<World> {
-        let n = s
+        let n = s.clone()
         match a {
-            .Create { node } => {
-                let h = s.hold(node)
-                if !h.create() { return .None }
-                n.set(node, h)
-            }
-            .Pause { node } => {
-                let h = s.hold(node)
-                if !h.pause() { return .None }
-                n.set(node, h)
-            }
+            .Create { node } => if !n.holds[node].create() { return .None }
+            .Pause { node } => if !n.holds[node].pause() { return .None }
             .Offer { node } => {
-                if paused_at(s.hold(node)) is .Some(epoch) { n.offers |= 1u64 << epoch } else { return .None }
+                if paused_at(s.holds[node]) is .Some(epoch) { n.offers |= 1u64 << epoch } else { return .None }
             }
-            .Deliver { node, from } => {
-                let h = s.hold(node)
-                if (s.offers & (1u64 << from)) == 0 || !h.offer(from) { return .None }
-                n.set(node, h)
-            }
+            .Deliver { node, from } => if (s.offers & (1u64 << from)) == 0 || !n.holds[node].offer(from) { return .None }
+            // The news that an owner went silent may be out of date, or wrong.
+            .Adopt { node, from } => if from == 0 || from > s.owner.epoch || !n.holds[node].adopt(from) { return .None }
             .Claim { node } => {
-                if s.hold(node).claimable() is .Some(from) && from < LAST_EPOCH {
-                    n.claims |= claim_bit(s.run_of(node), from)
+                if s.holds[node].claimable() is .Some(from) && from < LAST_EPOCH {
+                    n.claims[kind_of(s.holds[node])] |= claim_bit(s.runs[node], from)
                 } else { return .None }
             }
-            .Decide { run, from } => {
-                if (s.claims & claim_bit(run, from)) == 0 { return .None }
-                if n.owner.claim(run, from) { n.grants |= claim_bit(run, from) }
-                else { n.refusals |= claim_bit(run, from) }
+            .Decide { run, from, replace } => {
+                if (s.claims[replace] & claim_bit(run, from)) == 0 { return .None }
+                let leased = s.lease > 0 && m.bug != .ReplacesLeasedOwner
+                if (if replace == 1 { n.owner.replace(run, from, leased) } else { n.owner.claim(run, from) }) {
+                    n.lease = if m.bug == .GrantLeavesLease { 0 } else { TERM }
+                    n.grants[replace] |= grant_bit(run, from, 0)
+                } else { return .None }
             }
-            .Grant { node, from } => {
-                let h = s.hold(node)
-                if (s.grants & claim_bit(s.run_of(node), from)) == 0 || !h.granted(from) { return .None }
-                n.set(node, h)
+            .Grant { node, from, age, replace } => {
+                if (s.grants[replace] & grant_bit(s.runs[node], from, age)) == 0 || kind_of(s.holds[node]) != replace { return .None }
+                if age >= TERM && m.bug != .LateGrantCounts { return .None }
+                if !n.holds[node].granted(from) { return .None }
             }
+            // Refusals need no messages of their own. Once a claim would be refused it always will
+            // be, except that a silent owner can come back at any moment, and only a spare minds.
             .Refuse { node, from } => {
-                let h = s.hold(node)
-                if (s.refusals & claim_bit(s.run_of(node), from)) == 0 || !h.refused(from) { return .None }
-                if m.bug == .ForgetsEpoch { h = .Gone { epoch: 0 } }
-                n.set(node, h)
+                let owner = s.owner
+                let spare = s.holds[node] is .Spare { .. }
+                if !spare && ((s.claims[0] & claim_bit(s.runs[node], from)) == 0 || owner.claim(s.runs[node], from)) { return .None }
+                if !n.holds[node].refused(from) { return .None }
+                if m.bug == .ForgetsEpoch { n.holds[node] = .Gone { epoch: 0 } }
+            }
+            .Renew { node } => {
+                if s.owner.run == s.runs[node] { n.lease = TERM }
+                n.renewals[node] |= 1
+            }
+            .Renewed { node, age } => {
+                if (s.renewals[node] & (1u64 << age)) == 0 { return .None }
+                if s.left[node] == 0 && m.bug != .LapseUnnoticed { let _ = n.holds[node].pause() }
+                n.left[node] = std.num.max(s.left[node], if m.bug == .LateRenewalCounts { TERM } else { TERM - age })
+            }
+            .Tick => {
+                if n.lease > 0 { n.lease -= 1 }
+                for i in 0..2u64 {
+                    if n.left[i] > 0 { n.left[i] -= 1 }
+                    n.grants[i] = older(s.grants[i], 4 * LAST_EPOCH, m.bug == .LateGrantCounts)
+                    n.renewals[i] = older(s.renewals[i], 1, m.bug == .LateRenewalCounts)
+                }
             }
             .Restart { node } => {
-                let run = s.run_of(node)
-                if run >= 3 || (m.bug == .RestartKeepsRun && s.hold(node) == .Gone { epoch: 0 }) { return .None }
-                let next = if m.bug == .RestartKeepsRun { run } else { run + 2 }
-                if node == 0 { n.a_run = next } else { n.b_run = next }
-                n.set(node, .Gone { epoch: 0 })
+                if s.restarts > 0 { return .None }
+                n.restarts = 1
+                if m.bug != .RestartKeepsRun { n.runs[node] = s.runs[node] + 2 }
+                n.holds[node] = .Gone { epoch: 0 }
+                n.left[node] = 0
+                n.renewals[node] = 0
             }
+            // It no longer knows who has a lease, so it treats everyone as having a new one.
+            .RestartDirectory => n.lease = if m.bug == .DirectoryForgetsLeases || s.owner == UNOWNED { 0 } else { TERM }
             .Resume { node } => {
-                let from = match s.hold(node) {
+                let from = match s.holds[node] {
                     .Paused { epoch } => if m.bug == .ResumeWithoutClaim { epoch } else { return .None }
                     .Ready { epoch } => if m.bug == .RunsWhenReady && epoch > 0 { epoch } else { return .None }
                     _ => return .None
                 }
-                n.set(node, .Running { epoch: from })
+                n.holds[node] = .Running { epoch: from }
             }
         }
-        // Replies to a run that has ended can never be read again.
-        let live = run_bits(n.a_run) | run_bits(n.b_run)
-        n.grants &= live
-        n.refusals &= live
+        if m.bug == .None { n.tidy() }
         if n == s { .None } else { .Some(n) }
     }
 
     fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
-        if running(s.a) && running(s.b) {
+        if s.executes(0) && s.executes(1) {
             broken.push(verify.FailureId.invariant("machine", verify.FailureKind.Custom("runs-twice")))
         }
-        for node in 0..2u8 {
-            if s.hold(node) is .Running { epoch } && s.owner != (Owner { run: s.run_of(node), epoch }) {
+        for node in 0..2u64 {
+            if s.executes(node) && s.owner != (Owner { run: s.runs[node], epoch: newest(s.holds[node]) }) {
                 broken.push(verify.FailureId.invariant("machine", verify.FailureKind.Custom("runs-without-owning")))
             }
         }
@@ -159,23 +241,29 @@ priv fn explore(bug: Bug) -> verify.Explored<World, Act, verify.Exact<MoveModel,
         .try_explore(.{ name: "move", deadlock: false, max_states: .Some(20000000) })
 }
 
-test "a machine never runs on two nodes, whatever happens to messages and nodes" {
+test "a machine never runs on two nodes, whatever happens to messages, nodes, leases and the directory" {
     let explored = explore(.None)
     explored.verdict.assert_proved()
-    let there = false
+    let moved = false
+    let replaced = false
     let back = false
     for i in 0..explored.space.states_len() {
-        if explored.space.get_cloned(i) is .Some(w) {
-            there = there || w.b is .Running { epoch: 2 }
-            back = back || (w.a is .Running { epoch: 3 } && w.a_run == 1 && w.grants == (claim_bit(1, 0) | claim_bit(2, 1) | claim_bit(1, 2)))
+        if explored.space.get_cloned(i) is .Some(w) && w.executes(1) && w.runs == [1, 2] && w.lease > 0 {
+            moved = moved || w.holds == [Hold.Gone { epoch: 1 }, .Running { epoch: 2 }]
+            replaced = replaced || w.holds == [Hold.Running { epoch: 1 }, .Running { epoch: 2 }]
         }
+        if explored.space.get_cloned(i) is .Some(w) { back = back || (w.executes(0) && w.runs[0] == 1 && w.owner.epoch == 3 && w.offers == 6) }
     }
-    assert there && back
+    assert moved && replaced && back
     if explored.verdict is .Proved { stats: .Graph { states, edges, .. } } { let _ = dbg("$states states, $edges edges") }
 }
 
-test "the model catches each way of breaking the handover" {
-    for bug in [Bug.ResumeWithoutClaim, Bug.RestartKeepsRun, Bug.ForgetsEpoch, Bug.RunsWhenReady] {
-        assert explore(bug).verdict is .Violated { .. }
+test "the model catches each way of breaking the rules" {
+    for bug in [
+        Bug.ResumeWithoutClaim, Bug.RestartKeepsRun, Bug.ForgetsEpoch, Bug.RunsWhenReady, Bug.ReplacesLeasedOwner,
+        Bug.LapseUnnoticed, Bug.LateGrantCounts, Bug.LateRenewalCounts, Bug.GrantLeavesLease, Bug.DirectoryForgetsLeases,
+    ] {
+        let explored = explore(bug)
+        assert (bug, explored.verdict is .Violated { .. }) == (bug, true)
     }
 }

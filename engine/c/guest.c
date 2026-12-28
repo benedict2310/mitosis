@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define RAM ((size_t)32 << 20)
@@ -14,6 +15,13 @@ extern uint32_t rx(void *board, uint32_t byte);
 extern void boot(void *board, uint32_t entry);
 extern uint32_t load_kernel(uint8_t *ram, size_t len, const uint8_t *image, size_t image_len,
                             const uint8_t *record, size_t record_len);
+
+/* Nanoseconds since boot. Unlike CLOCK_MONOTONIC it counts time asleep, when leases also run out. */
+uint64_t guest_uptime(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_BOOTTIME, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
 
 static uint8_t *at(uint64_t ram) { return (uint8_t *)(uintptr_t)ram; }
 

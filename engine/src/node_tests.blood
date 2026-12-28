@@ -1,7 +1,7 @@
 namespace mitosis
 
 @derive(Copy, Eq)
-priv enum Fault { None, OfferLost, AnswerLost, DirectoryDown, DirectoryDownAfterOffer }
+priv enum Fault { None, OfferLost, AnswerLost, DirectoryDown, DirectoryDownAfterOffer, SaveFails }
 
 /// A directory in memory, the node that offers go to, and what the network does to them.
 priv struct Net {
@@ -9,6 +9,10 @@ priv struct Net {
     priv target: Node
     priv fault: Fault
     priv last_offer: Vec<u8>
+    priv now: u64
+    /// The run whose lease has ended, if any.
+    priv silent: u64
+    priv copy: Vec<u8>
 }
 
 priv fn fault_of(net: std.sync.Shared<std.sync.Mutex<Net>>) -> Fault {
@@ -20,11 +24,23 @@ priv fn set_fault(net: std.sync.Shared<std.sync.Mutex<Net>>, fault: Fault) {
 }
 
 priv layer Direct(net: std.sync.Shared<std.sync.Mutex<Net>>): Cluster {
-    fn claim(name: str, run: u64, from: u64) -> bool fails { WireError } {
+    fn now() -> u64 { std.sync.Shared.with_mutex<Net, u64>(net, |mut n: Net| -> u64 { n.now }) }
+    fn renew(_run: u64) -> Vec<Orphan> fails { WireError } {
+        if fault_of(net) == .DirectoryDown { fail .Unreachable { why: "down" } }
+        []
+    }
+    fn save(_name: str, _run: u64, _epoch: u64, copy: [u8]) fails { WireError } {
+        if fault_of(net) == .SaveFails { fail refuse("full") }
+        std.sync.Shared.with_mutex<Net, ()>(net, |mut n: Net| -> () { n.copy = copy.to_vec() })
+    }
+    fn fetch(_name: str) -> Vec<u8> fails { WireError } {
+        std.sync.Shared.with_mutex<Net, Vec<u8>>(net, |mut n: Net| -> Vec<u8> { n.copy.clone() })
+    }
+    fn claim(name: str, run: u64, from: u64, replace: bool) -> bool fails { WireError } {
         if fault_of(net) == .DirectoryDown { fail .Unreachable { why: "down" } }
         std.sync.Shared.with_mutex<Net, bool>(net, |mut n: Net| -> bool {
             let owner = n.owners.get(name) ?? UNOWNED
-            let granted = owner.claim(run, from)
+            let granted = if replace { owner.replace(run, from, owner.run != n.silent) } else { owner.claim(run, from) }
             n.owners.insert(name.clone(), owner)
             granted
         })
@@ -43,13 +59,19 @@ priv fn put_target(net: std.sync.Shared<std.sync.Mutex<Net>>, move node: Node) {
 
 priv fn deliver_offer(net: std.sync.Shared<std.sync.Mutex<Net>>, offer: [u8]) needs { Guest } fails { WireError } {
     let t = take_target(net)
-    try { provide { Direct(net) } { t.accept(Fields.new(offer.to_vec()))? } } catch { e => { put_target(net, move t); fail e } }
+    try { provide { Direct(net) } { let _ = t.renew()?; t.accept(Fields.new(offer.to_vec()))? } } catch { e => { put_target(net, move t); fail e } }
     put_target(net, move t)
 }
 
 priv layer Faulty(net: std.sync.Shared<std.sync.Mutex<Net>>): Cluster needs { Guest } {
-    fn claim(name: str, run: u64, from: u64) -> bool fails { WireError } {
-        provide { Direct(net) } { Cluster.claim(name, run, from)? }
+    fn now() -> u64 { provide { Direct(net) } { Cluster.now() } }
+    fn renew(run: u64) -> Vec<Orphan> fails { WireError } { provide { Direct(net) } { Cluster.renew(run)? } }
+    fn save(name: str, run: u64, epoch: u64, copy: [u8]) fails { WireError } {
+        provide { Direct(net) } { Cluster.save(name, run, epoch, copy)? }
+    }
+    fn fetch(name: str) -> Vec<u8> fails { WireError } { provide { Direct(net) } { Cluster.fetch(name)? } }
+    fn claim(name: str, run: u64, from: u64, replace: bool) -> bool fails { WireError } {
+        provide { Direct(net) } { Cluster.claim(name, run, from, replace)? }
     }
     fn offer(_to: str, offer: [u8]) fails { WireError } {
         std.sync.Shared.with_mutex<Net, ()>(net, |mut n: Net| -> () { n.last_offer = offer.to_vec() })
@@ -62,11 +84,12 @@ priv layer Faulty(net: std.sync.Shared<std.sync.Mutex<Net>>): Cluster needs { Gu
 }
 
 priv fn network() -> std.sync.Shared<std.sync.Mutex<Net>> {
-    std.sync.Shared.new_mutex<Net>(Net { owners: std.Map.new(), target: Node.new(2, BUILD), fault: .None, last_offer: [] })
+    std.sync.Shared.new_mutex<Net>(Net { owners: std.Map.new(), target: Node.new(2, BUILD), fault: .None, last_offer: [], now: 1, silent: 0, copy: [] })
 }
 
 priv fn boot_shop() -> Node needs { Guest, Cluster, std.sys.Fs } fails { WireError, std.sys.IoError } {
     let a = Node.new(1, BUILD)
+    let _ = a.renew()?
     a.start("shop", std.sys.Fs.read(KERNEL)?[..], std.sys.Fs.read(BUGGY)?[..])?
     a.type_text("shop", "ap")?
     while a.turn(SLICE) {}
@@ -82,7 +105,7 @@ priv fn target_runs(net: std.sync.Shared<std.sync.Mutex<Net>>) -> bool {
     std.sync.Shared.with_mutex<Net, bool>(net, |mut n: Net| -> bool { runs(n.target) })
 }
 
-priv fn settled_state(mut n: Node) -> [u8; 32] needs { Guest } {
+priv fn settled_state(mut n: Node) -> [u8; 32] needs { Guest, Cluster } {
     while n.turn(SLICE) {}
     let m = n.residents[0].lift()
     let digest = m.digest()
@@ -190,12 +213,12 @@ test "a source that cannot ask who won stays paused until it can" {
 test "a restarted directory remembers its grants" {
     provide { std.sys.Host } {
         let path = "/tmp/mitosis-directory-${std.sys.Clock.now()}"
-        let first = Directory.open(path)?
-        assert first.claim("shop", 1, 0)?
-        assert first.claim("shop", 2, 1)?
-        let again = Directory.open(path)?
-        assert again.claim("shop", 2, 1)?
-        assert !again.claim("shop", 1, 1)? && !again.claim("shop", 3, 0)?
+        let first = Directory.open(path, 0)?
+        assert first.claim("shop", 1, 0, false, 0)?
+        assert first.claim("shop", 2, 1, false, 0)?
+        let again = Directory.open(path, 0)?
+        assert again.claim("shop", 2, 1, false, 0)?
+        assert !again.claim("shop", 1, 1, false, 0)? && !again.claim("shop", 3, 0, false, 0)?
         std.sys.Fs.remove(path)?
     }
 }
@@ -208,5 +231,93 @@ test "two directories cannot share a state file" {
         let refused = try { std.sys.close_quiet(move lock_state(path)?); false } catch { WireError.Refused { .. } => true, e => fail e }
         std.sys.Fs.remove("$path.lock")?
         assert refused
+    }
+}
+
+test "a silent node stops, and its machine goes on elsewhere from the last saved copy" {
+    provide { Guest, std.sys.Host } {
+        let net = network()
+        defer { std.sync.Shared.release_mutex(move net) }
+        provide { Direct(net) } {
+            let a = boot_shop()?
+            assert a.save_next()? && !a.save_next()?
+            // The lease ends while the machine still has work to do.
+            a.type_text("shop", "p\r")?
+            std.sync.Shared.with_mutex<Net, ()>(net, |mut n: Net| -> () { n.now += LEASE - LEASE_MARGIN })
+            assert !a.turn(SLICE)
+            let b = Node.new(2, BUILD)
+            let _ = b.renew()?
+            let early = try { b.adopt(Orphan { name: "shop", from: 1 })?; false } catch { WireError.Refused { .. } => true, e => fail e }
+            assert early && !runs(b)
+            std.sync.Shared.with_mutex<Net, ()>(net, |mut n: Net| -> () { n.silent = 1 })
+            b.adopt(Orphan { name: "shop", from: 1 })?
+            assert runs(b)
+            // The first node comes back. It must not go on running what it has lost.
+            let _ = a.renew()?
+            assert !a.turn(SLICE)
+            a.settle_all()?
+            assert !runs(a) && a.residents[0].ram == 0
+            let text = finish_on(mut b)?
+            assert text.contains("app") && text.contains(" ok\n")
+            a.close()
+            b.close()
+        }
+    }
+}
+
+test "a node that was only cut off gets its machine back unchanged" {
+    provide { Guest, std.sys.Host } {
+        let net = network()
+        defer { std.sync.Shared.release_mutex(move net) }
+        provide { Direct(net) } {
+            let a = boot_shop()?
+            std.sync.Shared.with_mutex<Net, ()>(net, |mut n: Net| -> () { n.now += LEASE })
+            let _ = a.renew()?
+            assert !runs(a)
+            a.settle_all()?
+            assert a.residents[0].hold == .Running { epoch: 2 }
+            assert finish_on(mut a)?.contains(" ok\n")
+            a.close()
+        }
+    }
+}
+
+test "the directory gives away machines only after their owner's lease" {
+    provide { std.sys.Host } {
+        let path = "/tmp/mitosis-lease-${std.sys.Clock.now()}"
+        let d = Directory.open(path, 0)?
+        assert d.claim("shop", 1, 0, false, LEASE)?
+        let stale = try { d.save("shop", 2, 1, "x")?; false } catch { WireError.Refused { .. } => true, e => fail e }
+        assert stale
+        d.save("shop", 1, 1, "copy")?
+        assert d.renew(2, 2 * LEASE - 1).len() == 0 && !d.claim("shop", 2, 1, true, 2 * LEASE - 1)?
+        let orphans = d.renew(2, 2 * LEASE)
+        assert orphans.len() == 1 && orphans[0].name == "shop" && orphans[0].from == 1
+        // A restarted directory does not know who had a lease, so it waits one out.
+        let again = Directory.open(path, 0)?
+        assert again.renew(2, LEASE - 1).len() == 0 && !again.claim("shop", 2, 1, true, LEASE - 1)?
+        assert again.renew(2, LEASE).len() == 1 && again.fetch("shop")? == std.bytes.of_str("copy")
+        assert again.claim("shop", 2, 1, true, LEASE)?
+        std.sys.Fs.remove(copy_path(path, "shop"))?
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "a machine that cannot be saved does not hold up the others" {
+    provide { Guest, std.sys.Host } {
+        let net = network()
+        defer { std.sync.Shared.release_mutex(move net) }
+        provide { Direct(net) } {
+            let a = boot_shop()?
+            a.start("cafe", std.sys.Fs.read(KERNEL)?[..], std.sys.Fs.read(BUGGY)?[..])?
+            set_fault(net, .SaveFails)
+            let failed = try { let _ = a.save_next()?; false } catch { WireError.Refused { .. } => true, e => fail e }
+            assert failed
+            set_fault(net, .None)
+            assert a.save_next()?
+            assert a.residents[0].saved.0 == 0 && a.residents[1].saved.0 == 1
+            assert a.save_next()? && !a.save_next()?
+            a.close()
+        }
     }
 }

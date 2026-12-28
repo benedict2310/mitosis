@@ -2,7 +2,15 @@ namespace mitosis
 
 /// How a node reaches everyone else.
 pub service Cluster {
-    fn claim(name: str, run: u64, from: u64) -> bool fails { WireError };
+    /// Time that goes on while the computer sleeps.
+    fn now() -> u64;
+    /// With `replace`, the machine's owner must have gone silent.
+    fn claim(name: str, run: u64, from: u64, replace: bool) -> bool fails { WireError };
+    /// Asks for a new lease. Answers with machines that need a new owner.
+    fn renew(run: u64) -> Vec<Orphan> fails { WireError };
+    /// Stores a copy of a machine to restart it from.
+    fn save(name: str, run: u64, epoch: u64, copy: [u8]) fails { WireError };
+    fn fetch(name: str) -> Vec<u8> fails { WireError };
     /// Hands a frozen machine to another node. A failure does not mean the node did not get it.
     fn offer(to: str, offer: [u8]) fails { WireError };
 }
@@ -10,6 +18,8 @@ pub service Cluster {
 priv const MAX_INPUT: u64 = 4096
 priv const MAX_OUTPUT: u64 = 65536
 priv const SLICE: u64 = 1000000
+/// How often a machine that changed is saved.
+priv const SAVE_EVERY: u64 = 5000000000
 
 /// One machine this node has or had. `ram` is 0 when only its epoch is remembered.
 struct Resident {
@@ -21,6 +31,9 @@ struct Resident {
     priv output: Vec<u8>
     priv idle: bool
     priv stopped: bool
+    /// The epoch, clock and unread input when it was last saved.
+    priv saved: (u64, u64, u64)
+    priv save_at: u64
 }
 
 fn Resident.lift(r: Resident) -> Machine { Machine { board: r.board.clone(), ram: r.ram } }
@@ -39,6 +52,8 @@ fn Resident.drop_guest(mut r: Resident) needs { Guest } {
 fn Resident.busy(r: Resident) -> bool {
     r.hold is .Running { .. } && !r.stopped && (!r.idle || r.input.len() > 0)
 }
+
+fn Resident.save_state(r: Resident, epoch: u64) -> (u64, u64, u64) { (epoch, machine.clock(r.board), r.input.len()) }
 
 /// Runs for up to `slice` guest instructions, typing one queued byte each time the guest is idle.
 priv fn Resident.turn(mut r: Resident, slice: u64) needs { Guest } {
@@ -63,11 +78,12 @@ priv fn Resident.turn(mut r: Resident, slice: u64) needs { Guest } {
 pub struct Node {
     priv run: u64
     priv build: [u8; 32]
+    priv lease: Lease
     residents: Vec<Resident>
 }
 
 /// `run` must differ for every start of every node.
-pub fn Node.new(run: u64, build: [u8; 32]) -> Node { Node { run, build, residents: [] } }
+pub fn Node.new(run: u64, build: [u8; 32]) -> Node { Node { run, build, lease: Lease { end: 0 }, residents: [] } }
 
 fn refuse(why: str) -> WireError { .Refused { why: why.clone() } }
 
@@ -81,16 +97,33 @@ priv fn Node.slot(mut n: Node, name: str) -> u64 fails { WireError } {
     if n.find(name) is .Some(i) { return i }
     n.residents.push(Resident {
         name: name.clone(), hold: .Gone { epoch: 0 }, board: machine.Board {}, ram: 0,
-        input: [], output: [], idle: false, stopped: false,
+        input: [], output: [], idle: false, stopped: false, saved: (0, 0, 0), save_at: 0,
     })
     n.residents.len() - 1
+}
+
+/// Asks the directory for a new lease. If the last one has ended, another node may have taken
+/// over, so every machine has to be claimed again before it runs.
+pub fn Node.renew(mut n: Node) -> Vec<Orphan> needs { Cluster } fails { WireError } {
+    let sent = Cluster.now()
+    let orphans = Cluster.renew(n.run)?
+    if !n.lease.valid(Cluster.now()) {
+        for i in 0..n.residents.len() { let _ = n.residents[i].hold.pause() }
+    }
+    n.lease.renew(sent)
+    orphans
 }
 
 /// Asks the directory about a frozen copy, then runs it or deletes it. If the directory cannot
 /// be reached the copy stays frozen.
 priv fn Node.settle(mut n: Node, i: u64) needs { Guest, Cluster } fails { WireError } {
     if n.residents[i].hold.claimable() is .Some(from) {
-        if Cluster.claim(n.residents[i].name, n.run, from)? {
+        let sent = Cluster.now()
+        if Cluster.claim(n.residents[i].name, n.run, from, n.residents[i].hold is .Spare { .. })? {
+            // By the time a late grant arrives, the machine may have been given to someone else.
+            let fresh = Lease { end: 0 }
+            fresh.renew(sent)
+            if !fresh.valid(Cluster.now()) { fail .Unreachable { why: "the directory answered too late" } }
             let _ = n.residents[i].hold.granted(from)
         } else if n.residents[i].hold.refused(from) {
             n.residents[i].drop_guest()
@@ -103,6 +136,7 @@ priv fn Node.running(mut n: Node, name: str) -> u64 needs { Guest, Cluster } fai
     let i = n.find(name) ?? fail refuse("no such machine on this node")
     n.settle(i)?
     if !(n.residents[i].hold is .Running { .. }) { fail refuse("the machine is not on this node") }
+    if !n.lease.valid(Cluster.now()) { fail .Unreachable { why: "the directory is out of reach" } }
     i
 }
 
@@ -134,6 +168,48 @@ pub fn Node.console(mut n: Node, name: str) -> Vec<u8> needs { Guest, Cluster } 
     n.residents[i].output.clone()
 }
 
+/// Everything another node needs to go on running the machine, frozen at `from`.
+priv fn Node.pack(n: Node, i: u64, from: u64) -> Vec<u8> needs { Guest } {
+    let out: Vec<u8> = []
+    put_blob(mut out, n.residents[i].name)
+    put_u64(mut out, from)
+    put_u32(mut out, if n.residents[i].idle { 1 } else { 0 } | if n.residents[i].stopped { 2 } else { 0 })
+    put_blob(mut out, n.residents[i].input[..])
+    put_blob(mut out, n.residents[i].output[..])
+    let m = n.residents[i].lift()
+    put_blob(mut out, m.save(n.build)[..])
+    let _ = m.detach()
+    out
+}
+
+/// Saves a machine that is running here.
+fn Node.save(mut n: Node, i: u64, epoch: u64) needs { Guest, Cluster } fails { WireError } {
+    let state = n.residents[i].save_state(epoch)
+    // Set first, so that a machine that cannot be saved goes to the back of the queue.
+    n.residents[i].save_at = Cluster.now() + SAVE_EVERY
+    Cluster.save(n.residents[i].name, n.run, epoch, n.pack(i, epoch)[..])?
+    n.residents[i].saved = state
+}
+
+/// Saves the machine that has been due the longest. False when none is.
+pub fn Node.save_next(mut n: Node) -> bool needs { Guest, Cluster } fails { WireError } {
+    let now = Cluster.now()
+    if !n.lease.valid(now) { return false }
+    let next: Option<(u64, u64)> = .None
+    for i in 0..n.residents.len() {
+        if n.residents[i].hold is .Running { epoch } {
+            let due = n.residents[i].save_at
+            let gained = n.residents[i].saved.0 != epoch
+            if n.residents[i].save_state(epoch) == n.residents[i].saved || (!gained && now < due) { continue }
+            if next is .Some((best, _)) && n.residents[best].save_at <= due { continue }
+            next = .Some((i, epoch))
+        }
+    }
+    let (i, epoch) = next ?? return false
+    n.save(i, epoch)?
+    true
+}
+
 pub enum Moved { Away { bytes: u64 }, Stayed { why: str } }
 
 /// Freezes the machine, offers it, then asks the directory who owns it now. The other node's own
@@ -142,22 +218,21 @@ pub fn Node.move_to(mut n: Node, name: str, to: str) -> Moved needs { Guest, Clu
     let i = n.running(name)?
     let _ = n.residents[i].hold.pause()
     let from = n.residents[i].hold.claimable() ?? fail refuse("the machine is not on this node")
-    let offer: Vec<u8> = []
-    put_blob(mut offer, name)
-    put_u64(mut offer, from)
-    put_u32(mut offer, if n.residents[i].idle { 1 } else { 0 } | if n.residents[i].stopped { 2 } else { 0 })
-    put_blob(mut offer, n.residents[i].input[..])
-    put_blob(mut offer, n.residents[i].output[..])
-    let m = n.residents[i].lift()
-    put_blob(mut offer, m.save(n.build)[..])
-    let _ = m.detach()
+    let offer = n.pack(i, from)
     let why = try { Cluster.offer(to, offer[..])?; "the other node did not claim it" } catch { e => e.text() }
     n.settle(i)?
     if n.residents[i].ram == 0 { .Away { bytes: offer.len() } } else { .Stayed { why } }
 }
 
 /// Takes in a frozen machine and claims it.
-pub fn Node.accept(mut n: Node, move offer: Fields) needs { Guest, Cluster } fails { WireError } {
+pub fn Node.accept(mut n: Node, move offer: Fields) needs { Guest, Cluster } fails { WireError } { n.take_in(move offer, .None)? }
+
+/// Restarts a machine whose owner went silent from its last saved copy.
+pub fn Node.adopt(mut n: Node, move o: Orphan) needs { Guest, Cluster } fails { WireError } {
+    n.take_in(Fields.new(Cluster.fetch(o.name)?), .Some(o))?
+}
+
+priv fn Node.take_in(mut n: Node, move offer: Fields, orphan: Option<Orphan>) needs { Guest, Cluster } fails { WireError } {
     let name = offer.text()?
     let from = offer.u64()?
     let flags = offer.u32()?
@@ -166,13 +241,14 @@ pub fn Node.accept(mut n: Node, move offer: Fields) needs { Guest, Cluster } fai
     let saved = offer.blob()?
     offer.end()?
     if from == 0 || flags > 3 || input.len() > MAX_INPUT || output.len() > MAX_OUTPUT { fail .Malformed }
+    if orphan is .Some(o) && (o.name != name || from > o.from) { fail .Malformed }
     let m = try { Machine.load(saved[..], n.build)? } catch {
         CheckpointError.OtherBuild => fail refuse("the checkpoint is from a different build of mitosis")
         CheckpointError.NoMemory => fail refuse("the node is out of memory")
         CheckpointError.Malformed | CheckpointError.Corrupt => fail refuse("the checkpoint is damaged")
     }
     let i = try { n.slot(name)? } catch { e => { m.stop(); fail e } }
-    if !n.residents[i].hold.offer(from) {
+    if !(if orphan is .Some(o) { n.residents[i].hold.adopt(o.from) } else { n.residents[i].hold.offer(from) }) {
         m.stop()
         fail refuse("the checkpoint is out of date")
     }
@@ -186,11 +262,11 @@ pub fn Node.accept(mut n: Node, move offer: Fields) needs { Guest, Cluster } fai
     if n.residents[i].ram == 0 { fail refuse("the checkpoint is out of date") }
 }
 
-/// Gives each busy machine one turn. False when there was nothing to do.
-pub fn Node.turn(mut n: Node, slice: u64) -> bool needs { Guest } {
+/// Gives each busy machine one turn, while the lease lasts. False when there was nothing to do.
+pub fn Node.turn(mut n: Node, slice: u64) -> bool needs { Guest, Cluster } {
     let worked = false
     for i in 0..n.residents.len() {
-        if n.residents[i].busy() { n.residents[i].turn(slice); worked = true }
+        if n.residents[i].busy() && n.lease.valid(Cluster.now()) { n.residents[i].turn(slice); worked = true }
     }
     worked
 }
@@ -200,14 +276,15 @@ pub fn Node.settle_all(mut n: Node) needs { Guest, Cluster } fails { WireError }
     for i in 0..n.residents.len() { n.settle(i)? }
 }
 
-pub fn Node.status(n: Node) -> str {
+pub fn Node.status(n: Node) -> str needs { Cluster } {
+    let valid = n.lease.valid(Cluster.now())
     let out = ""
     for r in n.residents {
         let (state, epoch): (str, u64) = match r.hold {
             .Gone { epoch } => ("gone", epoch)
-            .Running { epoch } => (if r.stopped { "stopped" } else if r.busy() { "busy" } else { "idle" }, epoch)
+            .Running { epoch } => (if !valid { "waiting for the directory" } else if r.stopped { "stopped" } else if r.busy() { "busy" } else { "idle" }, epoch)
             .Paused { epoch } => ("paused", epoch)
-            .Ready { epoch } => ("ready", epoch)
+            .Ready { epoch } | .Spare { epoch } => ("ready", epoch)
         }
         out.push("${r.name} $state, ownership $epoch, clock ${machine.clock(r.board)}\n")
     }

@@ -19,6 +19,9 @@ pub shareable extern service Guest {
     fn load_board(mut board: machine.Board, bytes: [u8]) = "guest_load_board"
 }
 
+/// Time since this computer booted, including time asleep. Leases are measured with it.
+pub shareable extern service Uptime { fn now() -> u64 = "guest_uptime" }
+
 @derive(Copy, Eq, Show)
 pub enum EngineError { NoMemory, BadImage, InputRefused }
 

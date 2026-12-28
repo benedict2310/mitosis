@@ -27,7 +27,8 @@ jobs:
       - run: blood pkg fetch
       - run: blood check
       - run: blood lint
-      - run: blood test
+      # The model check needs an optimised build and longer than the default limit.
+      - run: blood test --release --timeout=300
       - run: blood build mitosis.main --release -o build/mitosis
       - name: Find the planted crash in 10,000 futures
         run: |
@@ -36,3 +37,4 @@ jobs:
       - run: ./build/mitosis --kernel guest/kernel.elf --app guest/rare_window_fixed.elf
       - run: ./build/mitosis --kernel guest/kernel.elf --app guest/rare_window.elf --replay 9828
       - run: ./scripts/check_move.sh ./build/mitosis
+      - run: ./scripts/check_node_failure.sh ./build/mitosis
