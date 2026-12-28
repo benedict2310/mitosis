@@ -29,7 +29,7 @@ priv fn Resident.put(mut r: Resident, move m: Machine) {
     match m { Machine { board, ram } => { r.board = board; r.ram = ram } }
 }
 
-priv fn Resident.drop_guest(mut r: Resident) needs { Guest } {
+fn Resident.drop_guest(mut r: Resident) needs { Guest } {
     if r.ram != 0 { Guest.unmap(r.ram) }
     r.ram = 0
     r.input = []
@@ -48,7 +48,7 @@ priv fn Resident.turn(mut r: Resident, slice: u64) needs { Guest } {
         if r.idle {
             let byte = r.input[0]
             r.input = r.input[1..r.input.len()].to_vec()
-            try { m.deliver(m.clock(), byte)? } catch { _ => r.stopped = true }
+            try { m.deliver(m.clock(), byte)? } catch { EngineError.InputRefused | EngineError.BadImage | EngineError.NoMemory => r.stopped = true }
         }
         match m.run(until, mut r.output) {
             .Idle => r.idle = true
@@ -69,7 +69,7 @@ pub struct Node {
 /// `run` must differ for every start of every node.
 pub fn Node.new(run: u64, build: [u8; 32]) -> Node { Node { run, build, residents: [] } }
 
-priv fn refuse(why: str) -> WireError { .Refused { why: why.clone() } }
+fn refuse(why: str) -> WireError { .Refused { why: why.clone() } }
 
 fn Node.find(n: Node, name: str) -> Option<u64> {
     for i in 0..n.residents.len() { if n.residents[i].name == name { return .Some(i) } }
@@ -110,7 +110,8 @@ pub fn Node.start(mut n: Node, name: str, kernel: [u8], app: [u8]) needs { Guest
     let i = n.slot(name)?
     if n.residents[i].hold != (Hold.Gone { epoch: 0 }) { fail refuse("that name is in use or was used before") }
     let m = try { Machine.boot(kernel, boot_record(app)?[..])? } catch {
-        e => fail refuse("the machine could not boot: $e")
+        EngineError.NoMemory => fail refuse("the node is out of memory")
+        _ => fail refuse("the kernel or app is not usable")
     }
     let _ = n.residents[i].hold.create()
     n.residents[i].put(move m)
@@ -150,7 +151,7 @@ pub fn Node.move_to(mut n: Node, name: str, to: str) -> Moved needs { Guest, Clu
     let m = n.residents[i].lift()
     put_blob(mut offer, m.save(n.build)[..])
     let _ = m.detach()
-    let why = try { Cluster.offer(to, offer[..])?; "the other node did not claim it" } catch { e => "$e" }
+    let why = try { Cluster.offer(to, offer[..])?; "the other node did not claim it" } catch { e => e.text() }
     n.settle(i)?
     if n.residents[i].ram == 0 { .Away { bytes: offer.len() } } else { .Stayed { why } }
 }
@@ -165,7 +166,11 @@ pub fn Node.accept(mut n: Node, move offer: Fields) needs { Guest, Cluster } fai
     let saved = offer.blob()?
     offer.end()?
     if from == 0 || flags > 3 || input.len() > MAX_INPUT || output.len() > MAX_OUTPUT { fail .Malformed }
-    let m = try { Machine.load(saved[..], n.build)? } catch { e => fail refuse("checkpoint refused: $e") }
+    let m = try { Machine.load(saved[..], n.build)? } catch {
+        CheckpointError.OtherBuild => fail refuse("the checkpoint is from a different build of mitosis")
+        CheckpointError.NoMemory => fail refuse("the node is out of memory")
+        CheckpointError.Malformed | CheckpointError.Corrupt => fail refuse("the checkpoint is damaged")
+    }
     let i = try { n.slot(name)? } catch { e => { m.stop(); fail e } }
     if !n.residents[i].hold.offer(from) {
         m.stop()
@@ -207,8 +212,4 @@ pub fn Node.status(n: Node) -> str {
         out.push("${r.name} $state, ownership $epoch, clock ${machine.clock(r.board)}\n")
     }
     out
-}
-
-pub fn Node.close(mut n: Node) needs { Guest } {
-    for i in 0..n.residents.len() { n.residents[i].drop_guest() }
 }

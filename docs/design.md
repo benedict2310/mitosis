@@ -35,7 +35,7 @@ The results below are older. They come from a throwaway C program around BloodOS
 
 **Note on finding the bug.** The test app reads the clock twice. If a two-second window ends between the reads, it indexes past an array and Blood stops it. Four different sets of 10,000 timings found 0, 1, 0 and 3 crashes. The search is a sample, so one press of Fork can miss. The demo should either use a recorded set of timings that is known to fail, and say so, or let the presenter press Fork again.
 
-**Not tested yet:** real network links, ARM64 nodes, compute-heavy guests, long-running guests, and all of this written in Blood instead of C.
+**Not tested yet:** links between real computers, ARM64 nodes, compute-heavy guests, long-running guests, and all of this written in Blood instead of C.
 
 ## Why it works
 
@@ -115,6 +115,16 @@ v1 supports two variations: **arrival time** and **a list of different inputs**.
 
 If the source never learns the outcome, it stays paused and asks. It never guesses.
 
+**As built in step 2.** A small directory process does the control plane's part of this. The target makes the claim itself, by asking the directory to raise the ownership number from the one the checkpoint was frozen at. Afterwards the source claims from the same number. Only one of the two claims can succeed, so the source either runs the machine again or deletes its copy. If it cannot reach the directory, it stays paused and asks again every second.
+
+A model check covers one machine, two nodes, two moves, and one restart of each node, with messages lost, repeated and late. It visits about one million states. The nodes run the same rule code that is checked. The check assumes the directory never forgets a grant, so the directory writes each one to disk before answering.
+
+Current limits:
+
+- A node handles one request at a time. While it waits for another node, up to 10 seconds if the answer is lost, its other machines wait too.
+- If the target restarts after claiming and before running the machine, the machine is lost.
+- There are no leases yet. A machine on a dead node cannot be restarted elsewhere until step 3 adds them.
+
 ### Lose a node
 
 Each node holds a lease that it renews with heartbeats. A node that cannot renew must pause its long-lived machines before the lease ends. The control plane waits for the lease plus a safety margin before starting a machine elsewhere. A network split can therefore cause a pause, but not two running owners.
@@ -165,7 +175,7 @@ Kubernetes API compatibility, containers, Linux programs, persistent volumes, co
 | 4. The wall | Tiles, console, rewind slider | The whole demo runs from the browser |
 | 5. Services | HTTP requests, replicas, draining and node loss | A node can be drained while its services keep answering |
 
-Step 1 is finished on a virtual machine. It keeps guest memory in C, because Blood has no copy-on-write mapping.
+Step 2's node agents, move and model check are done, but the move has only been tested on one computer, so step 2 is not finished. Step 1 is finished on a virtual machine. It keeps guest memory in C, because Blood has no copy-on-write mapping.
 
 ## Main risks
 

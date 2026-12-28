@@ -73,6 +73,10 @@ priv fn boot_shop() -> Node needs { Guest, Cluster, std.sys.Fs } fails { WireErr
     a
 }
 
+priv fn Node.close(mut n: Node) needs { Guest } {
+    for i in 0..n.residents.len() { n.residents[i].drop_guest() }
+}
+
 priv fn runs(n: Node) -> bool { n.find("shop") is .Some(i) && n.residents[i].hold is .Running { .. } }
 priv fn target_runs(net: std.sync.Shared<std.sync.Mutex<Net>>) -> bool {
     std.sync.Shared.with_mutex<Net, bool>(net, |mut n: Net| -> bool { runs(n.target) })
@@ -144,7 +148,7 @@ test "a lost offer leaves the machine running where it was" {
             assert runs(a) && !target_runs(net)
             // The lost offer turns up after the machine has moved on.
             let late = std.sync.Shared.with_mutex<Net, Vec<u8>>(net, |mut n: Net| -> Vec<u8> { n.last_offer.clone() })
-            let refused = try { deliver_offer(net, late[..])?; false } catch { _ => true }
+            let refused = try { deliver_offer(net, late[..])?; false } catch { WireError.Refused { .. } => true, e => fail e }
             assert refused && !target_runs(net)
             assert finish_on(mut a)?.contains(" ok\n")
             a.close()
@@ -173,7 +177,7 @@ test "a source that cannot ask who won stays paused until it can" {
         provide { Faulty(net) } {
             let a = boot_shop()?
             set_fault(net, .DirectoryDownAfterOffer)
-            let unknown = try { let _ = a.move_to("shop", "b")?; false } catch { WireError.Unreachable { .. } => true, _ => false }
+            let unknown = try { let _ = a.move_to("shop", "b")?; false } catch { WireError.Unreachable { .. } => true, e => fail e }
             assert unknown && !runs(a) && a.residents[0].ram != 0 && target_runs(net)
             set_fault(net, .None)
             a.settle_all()?

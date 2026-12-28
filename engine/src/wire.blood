@@ -3,9 +3,17 @@ namespace mitosis
 @derive(Eq, Show)
 pub enum WireError { Malformed, Unauthenticated, Unreachable { why: str }, Refused { why: str } }
 
+pub fn WireError.text(e: WireError) -> str {
+    match e {
+        .Malformed => "the other side sent something unreadable"
+        .Unauthenticated => "the other side has a different token"
+        .Unreachable { why } | .Refused { why } => why.clone()
+    }
+}
+
 /// The most a frame may carry: every page of a guest, with room for its tables and console.
 pub const MAX_FRAME: u32 = 40 << 20
-priv const FRAME_HEAD: u64 = 36
+pub const FRAME_HEAD: u64 = 36
 
 /// Reads fields in the order `put_*` wrote them.
 pub struct Fields { priv bytes: Vec<u8>, priv at: u64 }
@@ -18,6 +26,14 @@ pub fn Fields.skip(mut f: Fields, len: u64) -> u64 fails { WireError } {
     f.at += len
     from
 }
+
+pub fn Fields.u8(mut f: Fields) -> u8 fails { WireError } {
+    let at = f.skip(1)?
+    f.bytes[at]
+}
+
+/// Everything not read yet.
+pub fn Fields.rest(f: Fields) -> Vec<u8> { f.bytes[f.at..f.bytes.len()].to_vec() }
 
 pub fn Fields.u32(mut f: Fields) -> u32 fails { WireError } {
     let at = f.skip(4)?
