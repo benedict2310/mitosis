@@ -22,10 +22,12 @@ fn open_head(keys: Keys, head: [u8]) -> (Role, u64) fails { WireError } {
         else if keys.user is .Some(key) && tag.eq(std.hash.blake3_keyed(key, head[0..FRAME_SIGNED])) { .User }
         else { fail .Unauthenticated }
     let len = std.bytes.load_u32_le(head, 0)
-    if len == 0 || len > MAX_FRAME { fail .Malformed }
+    if len == 0 || len > (if role == .Peer { MAX_FRAME } else { MAX_USER_FRAME }) { fail .Malformed }
     (role, len.to_u64())
 }
 
+/// Enough for a kernel and an application, the most a user sends.
+priv const MAX_USER_FRAME: u32 = 2 << 20
 priv const MAX_CALLERS: u64 = 64
 priv const HEAD_TIMEOUT: u64 = 5000000000
 priv const BODY_TIMEOUT: u64 = 10000000000
@@ -44,8 +46,8 @@ priv linear struct Caller {
 /// One whole request. `fd` still expects an answer.
 pub linear struct Request { pub fd: std.os.Fd, pub role: Role, pub fields: Fields }
 
-/// Everyone connecting to a server. None of them can hold the server up, and one without a key
-/// costs it at most a frame head and a place that is given up when someone else needs it.
+/// Everyone connecting to a server. None of them can hold the server up. One without a key
+/// costs it at most a frame head, and users cannot take the places of nodes.
 pub linear struct Callers {
     priv poll: std.sys.Poller
     priv waiting: Vec<Caller>
@@ -65,13 +67,13 @@ priv fn Callers.drop_at(mut c: Callers, i: u64) needs { std.sys.Net } {
     }
 }
 
-/// Takes in a connection. When full, the one that has waited longest without a key makes room.
+/// Takes in a connection. When full, the one that has waited longest makes room, unless it is a node.
 priv fn Callers.admit(mut c: Callers, listener: std.os.Fd, now: u64)
     needs { std.sys.Poll, std.sys.Net, std.sys.Stdio }
 {
     let fd = next_caller(listener) ?? return
     if c.waiting.len() >= MAX_CALLERS {
-        match c.waiting.find_index({ w: Caller => w.role is .None }) {
+        match c.waiting.find_index({ w: Caller => w.role != .Some(.Peer) }) {
             .Some(i) => c.drop_at(i)
             .None => { std.sys.Net.close_quiet(move fd); return }
         }

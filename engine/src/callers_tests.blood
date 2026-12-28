@@ -84,3 +84,43 @@ test "silent and slow callers do not hold up a real one" {
         assert whole
     }
 }
+
+priv fn opens(key: [u8; 32], len: u32) -> bool fails { WireError } {
+    let head: Vec<u8> = []
+    put_u32(mut head, len)
+    head.push_bytes([0; 32])
+    let tag = std.hash.blake3_keyed(key, head[..])
+    head.push_bytes(tag)
+    try { let _ = open_head(test_keys(), head[..])?; true } catch { WireError.Malformed => false, e => fail e }
+}
+
+test "only nodes may send something as large as a machine" {
+    assert opens(role_key(.User, "users"), MAX_USER_FRAME)? && !opens(role_key(.User, "users"), MAX_USER_FRAME + 1)?
+    assert opens(role_key(.Peer, "nodes"), MAX_FRAME)? && !opens(role_key(.Peer, "nodes"), MAX_FRAME + 1)?
+}
+
+test "a node still gets in when users hold every place" {
+    provide { std.sys.Host, std.os.Libc } {
+        let listener = listen("127.0.0.1:0", false)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let callers = Callers.new(listener)?
+        defer { callers.close() }
+        let users: Vec<std.os.Fd> = Vec.new()
+        defer { users.drain_with({ move fd: std.os.Fd => std.sys.Net.close_quiet(move fd) }) }
+        let slow = seal(role_key(.User, "users"), "hello")
+        for _ in 0..MAX_CALLERS {
+            let fd = std.sys.Net.connect(to, .None)?
+            let _ = try std.sys.Net.send(fd, slow[0..FRAME_HEAD])
+            users.push(move fd)
+            for _ in 0..3u8 { assert !callers.whole_request(listener)? }
+        }
+        assert callers.waiting.all({ w: Caller => w.role == .Some(.User) })
+        let node = std.sys.Net.connect(to, .None)?
+        defer { std.sys.Net.close_quiet(move node) }
+        std.sys.Net.send(node, seal(role_key(.Peer, "nodes"), "hello")[..])?
+        let whole = false
+        for _ in 0..5u8 { whole = whole || callers.whole_request(listener)? }
+        assert whole
+    }
+}
