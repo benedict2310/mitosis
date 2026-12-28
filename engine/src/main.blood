@@ -136,14 +136,15 @@ priv fn fork_machine(key: [u8; 32], node: str, name: str, s: Swarm) -> u8
     let origin = freeze_on(key, node, name)?
     let done = spread(key, origin, s)?
     let code = report(done.outcomes, (std.sys.Clock.now() - begin) / 1000000)
-    for (at, count) in done.ran { say("$at ran $count") }
+    for w in done.workers { say("${w.at} ran ${w.ran}") }
     let bad = done.outcomes.find_index({ o: Outcome => o.verdict != .Passed }) ?? return code
     let future = done.outcomes[bad].future
     let first: Option<[u8; 32]> = .None
     let same = 0u64
     let asked = 0u64
-    for (at, count) in done.ran {
-        if count == 0 { continue }
+    for w in done.workers {
+        if w.ran == 0 { continue }
+        let at = w.at
         asked += 1
         let (digest, text) = try { replay_on(key, origin, s, at, future)? } catch { e => { say("$at could not replay it: ${e.text()}"); continue } }
         if first is .None { first = .Some(digest); say("replay of $future: state ${std.enc.hex_32(digest)}\n$text") }
