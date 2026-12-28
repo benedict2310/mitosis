@@ -1,0 +1,33 @@
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18
+      - run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood build mitosis.main --release -o build/mitosis
+      - name: Find the planted crash in 10,000 futures
+        run: |
+          ./build/mitosis --kernel guest/kernel.elf --app guest/rare_window.elf | tee out.txt || true
+          grep -qx 'future 9828: failed at clock 78009736' out.txt
+      - run: ./build/mitosis --kernel guest/kernel.elf --app guest/rare_window_fixed.elf
+      - run: ./build/mitosis --kernel guest/kernel.elf --app guest/rare_window.elf --replay 9828

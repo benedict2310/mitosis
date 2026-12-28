@@ -19,7 +19,9 @@ Claim to use: "stock Kubernetes cannot fork a running pod." Do not claim that no
 
 ## What has been tested
 
-These come from a throwaway C program around BloodOS's Blood interpreter, on one 8-core x86-64 VM. "Nodes" were four separate processes talking over TCP on that VM, with two threads each.
+Step 1 is now built in Blood, with about 70 lines of C for guest memory. On one 8-core x86-64 VM, 10,000 forks took 0.7-0.9 s, and 100 of 100 replays matched.
+
+The results below are older. They come from a throwaway C program around BloodOS's Blood interpreter, on one 8-core x86-64 VM. "Nodes" were four separate processes talking over TCP on that VM, with two threads each.
 
 | Question | Result |
 |---|---|
@@ -163,7 +165,7 @@ Kubernetes API compatibility, containers, Linux programs, persistent volumes, co
 | 4. The wall | Tiles, console, rewind slider | The whole demo runs from the browser |
 | 5. Services | HTTP requests, replicas, draining and node loss | A node can be drained while its services keep answering |
 
-Step 1 carries the most risk, because it moves the tested idea from C into Blood. If Blood's early state blocks it, we keep the runner's memory handling in C and continue.
+Step 1 is finished on a virtual machine. It keeps guest memory in C, because Blood has no copy-on-write mapping.
 
 ## Main risks
 

@@ -3,8 +3,8 @@ namespace mitosis
 pub const PAGE: u64 = 4096
 pub const PAGES: u32 = 8192
 
-/// Host memory for guests, behind `c/guest.c`.
-pub extern service Guest {
+/// Host memory for guests, behind `c/guest.c`. Safe across threads, which never share a guest.
+pub shareable extern service Guest {
     fn map(fd: i32) -> u64 = "guest_map"
     fn unmap(ram: u64) = "guest_unmap"
     fn boot(ram: u64, mut board: machine.Board, image: [u8], record: [u8]) -> u32 = "guest_boot"
@@ -52,6 +52,11 @@ pub fn Machine.stop(move m: Machine) needs { Guest } {
     match m { Machine { board: _, ram } => Guest.unmap(ram) }
 }
 
+/// Gives up the machine but leaves its memory mapped. The caller must unmap it.
+pub fn Machine.detach(move m: Machine) -> u64 {
+    match m { Machine { board: _, ram } => ram }
+}
+
 pub fn Machine.clock(m: Machine) -> u64 { machine.clock(m.board) }
 
 /// Runs until the guest is idle, stops, or its clock reaches `until`. Console bytes go to `out`.
@@ -75,6 +80,23 @@ pub fn Machine.deliver(mut m: Machine, at: u64, byte: u8) needs { Guest } fails 
     if Guest.rx(mut m.board, byte.to_u32()) != 1 { fail .InputRefused }
 }
 
+/// Digest of all RAM, CPU and device state. Equal digests mean the machines are identical.
+pub fn Machine.digest(m: Machine) -> [u8; 32] needs { Guest } {
+    let h = std.hash.Blake3.new()
+    let board: Vec<u8> = Vec.filled(std.mem.size_of<machine.Board>(), 0)
+    Guest.board(m.board, mut board[..])
+    h.update(board[..])
+    let page: Vec<u8> = Vec.filled(PAGE, 0)
+    let index: [u8; 4] = [0; 4]
+    for i in 0..PAGES {
+        if Guest.page(m.ram, i, mut page[..]) == 0 { continue }
+        std.bytes.store_u32_le_slice(mut index, 0, i)
+        h.update(index)
+        h.update(page[..])
+    }
+    h.finish()
+}
+
 pub fn Machine.freeze(m: Machine) -> Checkpoint needs { Guest } fails { EngineError } {
     let fd = Guest.file()
     if fd < 0 { fail .NoMemory }
@@ -96,4 +118,15 @@ pub fn Checkpoint.fork(c: Checkpoint) -> Machine needs { Guest } fails { EngineE
 
 pub fn Checkpoint.close(move c: Checkpoint) needs { Guest } {
     match c { Checkpoint { board: _, fd, pages: _ } => Guest.close(fd) }
+}
+
+/// Boot data in BloodOS's `BOS1` layout, with `program` installed as the shell command `app`.
+pub fn boot_record(program: [u8]) -> Vec<u8> fails { EngineError } {
+    if program.len() > 131072 { fail .BadImage }
+    let r: Vec<u8> = Vec.filled(16384 + program.len(), 0)
+    let magic: [u8] = "BOS1"
+    for i in 0..4u64 { r[i] = magic[i] }
+    std.bytes.store_u32_le_slice(mut r[..], 8, program.len().to_u32())
+    for i in 0..program.len() { r[16384 + i] = program[i] }
+    r
 }

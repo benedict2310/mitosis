@@ -1,0 +1,12 @@
+priv fn put(value: u64) -> bool needs { Output } {
+    if value >= 10 && !put(value / 10) { return false }
+    write_byte(48 + (value % 10).to_u8())
+}
+
+pub fn app() -> u8 needs { Clock, Output } {
+    let slots: [u64; 50] = [0; 50]
+    let window = uptime_ms() / 2000
+    let slot = (uptime_ms() - window * 2000) / 40
+    slots[slot] += 1
+    if print("slot ") && put(slot) && print(" ok\n") { 0 } else { 1 }
+}
