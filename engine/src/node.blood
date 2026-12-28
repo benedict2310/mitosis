@@ -207,7 +207,7 @@ pub fn Node.status(n: Node) -> str {
             .Gone { epoch } => ("gone", epoch)
             .Running { epoch } => (if r.stopped { "stopped" } else if r.busy() { "busy" } else { "idle" }, epoch)
             .Paused { epoch } => ("paused", epoch)
-            .Ready { epoch } => ("ready", epoch)
+            .Ready { epoch } | .Spare { epoch } => ("ready", epoch)
         }
         out.push("${r.name} $state, ownership $epoch, clock ${machine.clock(r.board)}\n")
     }

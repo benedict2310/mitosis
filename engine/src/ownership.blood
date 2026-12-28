@@ -14,6 +14,13 @@ pub fn Owner.claim(mut o: Owner, run: u64, from: u64) -> bool {
     o.run == run && o.epoch == from + 1
 }
 
+/// Takes the machine over from an owner that stopped renewing its lease. `leased` says whether
+/// the present owner may still be running.
+pub fn Owner.replace(mut o: Owner, run: u64, from: u64, leased: bool) -> bool {
+    if o.epoch == from && (from == 0 || leased) { return false }
+    o.claim(run, from)
+}
+
 /// A machine nobody has started.
 pub const UNOWNED: Owner = Owner { run: 0, epoch: 0 }
 
@@ -28,6 +35,8 @@ pub enum Hold {
     Paused { epoch: u64 }
     /// A checkpoint from another node, checked but not running.
     Ready { epoch: u64 }
+    /// A saved copy of a machine whose owner went silent. It may only run once that owner is replaced.
+    Spare { epoch: u64 }
 }
 
 /// Prepares a machine that has never run. It still has to be claimed, so a name starts only once.
@@ -41,7 +50,7 @@ pub fn Hold.pause(mut h: Hold) -> bool {
     match h {
         .Running { epoch } => { h = .Paused { epoch }; true }
         .Paused { .. } => true
-        .Gone { .. } | .Ready { .. } => false
+        .Gone { .. } | .Ready { .. } | .Spare { .. } => false
     }
 }
 
@@ -49,17 +58,23 @@ pub fn Hold.pause(mut h: Hold) -> bool {
 pub fn Hold.offer(mut h: Hold, from: u64) -> bool {
     match h {
         .Running { .. } => return false
-        .Ready { epoch } => if from < epoch { return false }
+        .Ready { epoch } | .Spare { epoch } => if from < epoch { return false }
         .Gone { epoch } | .Paused { epoch } => if from <= epoch { return false }
     }
     h = .Ready { epoch: from }
     true
 }
 
+/// Takes in a saved copy of a machine whose owner went silent at `from`.
+pub fn Hold.adopt(mut h: Hold, from: u64) -> bool {
+    if h is .Gone { epoch } && from > epoch { h = .Spare { epoch: from }; return true }
+    false
+}
+
 /// The epoch to claim from, if this node has a frozen copy.
 pub fn Hold.claimable(h: Hold) -> Option<u64> {
     match h {
-        .Paused { epoch } | .Ready { epoch } => .Some(epoch)
+        .Paused { epoch } | .Ready { epoch } | .Spare { epoch } => .Some(epoch)
         .Gone { .. } | .Running { .. } => .None
     }
 }
@@ -74,6 +89,21 @@ pub fn Hold.granted(mut h: Hold, from: u64) -> bool {
 /// The directory refused a claim made at `from`: the copy frozen then is out of date.
 pub fn Hold.refused(mut h: Hold, from: u64) -> bool {
     if h.claimable() != .Some(from) { return false }
-    h = .Gone { epoch: from }
+    // The silent owner may be back, and may still offer the machine at this same epoch.
+    h = .Gone { epoch: if h is .Spare { .. } { from - 1 } else { from } }
     true
 }
+
+/// How long a node may go on running machines after the directory last heard from it.
+pub const LEASE: u64 = 20000000000
+/// Nodes stop this much sooner, which allows for a clock that runs slow and for a turn in progress.
+pub const LEASE_MARGIN: u64 = 2000000000
+
+/// When a node's lease ends, as the node sees it. It counts from when the request was sent,
+/// so the directory, which counts from when it arrived, always ends the lease later.
+@derive(Copy, Eq, Show)
+pub struct Lease { pub end: u64 }
+
+/// Applies an answer to a request sent at `sent`. An answer that took too long means nothing.
+pub fn Lease.renew(mut l: Lease, sent: u64) { l.end = std.num.max(l.end, sent + LEASE - LEASE_MARGIN) }
+pub fn Lease.valid(l: Lease, now: u64) -> bool { now < l.end }
