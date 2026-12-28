@@ -9,6 +9,7 @@ The fork engine (step 1) works, and a running machine can move between two nodes
 You need Linux, Blood 0.0.25, and Clang and lld 18 or 21.
 
 ```sh
+blood pkg fetch
 blood build mitosis.main --release -o build/mitosis
 ./build/mitosis --kernel guest/kernel.elf --app guest/rare_window.elf
 ```
