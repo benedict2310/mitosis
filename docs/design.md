@@ -35,7 +35,7 @@ The results below are older. They come from a throwaway C program around BloodOS
 
 **Note on finding the bug.** The test app reads the clock twice. If a two-second window ends between the reads, it indexes past an array and Blood stops it. Four different sets of 10,000 timings found 0, 1, 0 and 3 crashes. The search is a sample, so one press of Fork can miss. The demo should either use a recorded set of timings that is known to fail, and say so, or let the presenter press Fork again.
 
-**Not tested yet:** links between real computers, ARM64 nodes, compute-heavy guests, long-running guests, and all of this written in Blood instead of C.
+**Not tested yet:** ARM64 nodes, compute-heavy guests, long-running guests, and all of this written in Blood instead of C.
 
 ## Why it works
 
@@ -119,6 +119,8 @@ If the source never learns the outcome, it stays paused and asks. It never guess
 
 A model check covers one machine, two nodes, two moves, and one restart of each node, with messages lost, repeated and late. It visits about one million states. The nodes run the same rule code that is checked. The check assumes the directory never forgets a grant, so the directory writes each one to disk before answering.
 
+**Tested between two computers.** Five machines moved from an Apple M3 Max to a cloud x86-64 VM, each halfway through a typed command. The Mac's node was then killed, and all five finished on the VM with the same output and guest clock as a machine that never moved. Each sent 305 KB and was stopped for at most 371-714 ms. The Mac ran the same x86-64 program under QEMU in a container, and traffic went through an SSH tunnel over the internet. Moving from the VM to the Mac was not tested, because the tunnel allowed connections in one direction only.
+
 Current limits:
 
 - A node handles one request at a time. While it waits for another node, up to 10 seconds if the answer is lost, its other machines wait too.
@@ -175,7 +177,7 @@ Kubernetes API compatibility, containers, Linux programs, persistent volumes, co
 | 4. The wall | Tiles, console, rewind slider | The whole demo runs from the browser |
 | 5. Services | HTTP requests, replicas, draining and node loss | A node can be drained while its services keep answering |
 
-Step 2's node agents, move and model check are done, but the move has only been tested on one computer, so step 2 is not finished. Step 1 is finished on a virtual machine. It keeps guest memory in C, because Blood has no copy-on-write mapping.
+Step 2 is finished: a machine moved mid-command between two real computers, and the model check passes. Step 1 is finished on a virtual machine. It keeps guest memory in C, because Blood has no copy-on-write mapping.
 
 ## Main risks
 
