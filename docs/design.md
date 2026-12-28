@@ -112,7 +112,7 @@ v1 supports two variations: **arrival time** and **a list of different inputs**.
 2. The command splits the swarm into shares of 250 futures. It keeps up to eight queued on each live node, so a node starts the next share without waiting for the network, and faster nodes do more.
 3. A node without the frozen copy fetches it from the first node and checks its hash. Users never receive it.
 4. A node runs a few futures at a time between its other work, so its own machines go on and its lease is renewed.
-5. If a connection fails, its share goes to another node, or back to the same one after a pause. A node that fails four times in a row, with no result in between, is given up. When no new shares are left, idle nodes also take over shares that others still have, and the first result counts. A future gives the same result wherever it runs, so rerunning one is harmless.
+5. If a connection fails, its share goes to another node, or back to the same one after a pause. A node that fails four times in a row, with no result in between, is given up. When no new shares are left, idle nodes also run shares that others still have, and the first result counts. A future gives the same result wherever it runs, so rerunning one is harmless.
 6. The first failure is replayed on every node that took part, and the final states are compared.
 
 With four nodes on one 8-core VM, 10,000 futures took 1.2 s and all four nodes replayed the planted crash identically. The nodes shared the same cores, so this shows that spreading works, not that it is faster. A node killed and another frozen during a swarm of 100,000 lost nothing.

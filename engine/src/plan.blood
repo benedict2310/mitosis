@@ -34,7 +34,8 @@ fn Plan.range(p: Plan, share: u64) -> (u32, u32) {
 
 fn Plan.done(p: Plan) -> bool { p.left == 0 }
 
-fn Plan.stuck(p: Plan) -> bool { p.workers.all({ w: Worker => w.strikes >= MAX_STRIKES }) }
+/// Whether nothing more can come. A node that was given up may still answer for a share it has.
+fn Plan.stuck(p: Plan) -> bool { p.out.len() == 0 && p.workers.all({ w: Worker => w.strikes >= MAX_STRIKES }) }
 
 priv fn Plan.queued(p: Plan, node: u64) -> u64 {
     let n = 0u64
@@ -48,14 +49,21 @@ priv fn Plan.copies(p: Plan, share: u64) -> u64 {
     n
 }
 
-/// The share handed out last that only another node has. Its node is the least likely to have begun it.
+/// The share on the fewest other nodes. Of those, the last one handed out is the least likely to
+/// have begun.
 priv fn Plan.rescue(p: Plan, node: u64) -> Option<u64> {
+    let best: Option<(u64, u64)> = .None
     let i = p.out.len()
     while i > 0 {
         i -= 1
-        if p.out[i].node != node && p.copies(p.out[i].share) == 1 { return .Some(p.out[i].share) }
+        let share = p.out[i].share
+        if p.out.any({ t: Task => t.share == share && t.node == node }) { continue }
+        let copies = p.copies(share)
+        if best is .Some((_, least)) && least <= copies { continue }
+        best = .Some((share, copies))
     }
-    .None
+    let (share, _) = best ?? return .None
+    .Some(share)
 }
 
 /// The next share to hand out, to the node with the least to do.

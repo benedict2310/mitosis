@@ -39,6 +39,29 @@ test "an idle node takes over what a silent one has, so the swarm still ends" {
     assert p.workers[1].ran == 2500
 }
 
+test "a share that two silent nodes have goes to a third" {
+    let p = Plan.new(["silent", "silent too", "c"], 250)
+    let first = hand_out(mut p, 0)
+    assert first.len() == 3
+    for t in first { if t.node == 2 { p.landed(t) } }
+    assert p.done()
+}
+
+test "a node given up can still answer for a share it has" {
+    let p = Plan.new(["a"], 500)
+    let sent = hand_out(mut p, 0)
+    let now = 0u64
+    for _ in 0..4u8 {
+        let _ = p.failed(sent[0], now)
+        now += 5000 * MS
+        // Only the first share is sent again.
+        if hand_out(mut p, now).len() == 0 { break }
+    }
+    assert !p.stuck()
+    p.landed(sent[1])
+    assert hand_out(mut p, now).len() == 1
+}
+
 test "one lost link counts once, and a node that keeps failing is given up" {
     let p = Plan.new(["a"], 1000)
     let now = 0u64
