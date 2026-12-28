@@ -21,11 +21,10 @@ pub fn lock_state(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.I
 pub fn Directory.open(path: str) -> Directory needs { std.sys.Fs } fails { std.sys.IoError, WireError } {
     let owners: std.Map<str, Owner> = std.Map.new()
     if std.sys.Fs.exists(path)? {
-        let saved = std.sys.Fs.read(path)?
-        // A crash can leave a file that was replaced but never flushed. Repeated claims are
-        // granted from memory, so what was read has to be on disk first.
-        std.sys.Fs.write_durable(path, saved[..], .Stable)?
-        let f = Fields.new(saved)
+        // Every save is flushed before it is renamed into place, but a crash can come before the
+        // rename is. Repeated claims are granted from memory, so finish that first.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? ""))?
+        let f = Fields.new(std.sys.Fs.read(path)?)
         let count = f.u32()?
         for _ in 0..count {
             let name = f.text()?
