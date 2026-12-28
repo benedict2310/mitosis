@@ -7,12 +7,14 @@ dir=$(mktemp -d)
 pids=
 trap 'kill $pids 2>/dev/null || true; rm -rf "$dir"' EXIT
 a=127.0.0.1:7101 b=127.0.0.1:7102 directory=127.0.0.1:7100
-head -c 32 /dev/urandom > "$dir/token"
-key="--token-file $dir/token"
+head -c 32 /dev/urandom > "$dir/nodes"
+head -c 32 /dev/urandom > "$dir/users"
+key="--token-file $dir/users"
+peer="--node-token-file $dir/nodes"
 
-"$bin" directory --listen $directory --state "$dir/owners" $key & pids="$pids $!"
-"$bin" node --listen $a --directory $directory $key & first=$!; pids="$pids $first"
-"$bin" node --listen $b --directory $directory $key & pids="$pids $!"
+"$bin" directory --listen $directory --state "$dir/owners" $peer & pids="$pids $!"
+"$bin" node --listen $a --directory $directory $peer --user-token-file $dir/users & first=$!; pids="$pids $first"
+"$bin" node --listen $b --directory $directory $peer --user-token-file $dir/users & pids="$pids $!"
 for node in $a $b; do
     i=0
     until "$bin" status --node $node $key 2>/dev/null; do
@@ -20,6 +22,7 @@ for node in $a $b; do
     done
 done
 
+if "$bin" status --node $a --token-file "$dir/nodes"; then echo "the node token works for users"; exit 1; fi
 "$bin" start --node $a --kernel guest/kernel.elf --app guest/rare_window_fixed.elf shop $key
 "$bin" type --node $a shop ap $key
 "$bin" move --node $a shop --to $b $key
