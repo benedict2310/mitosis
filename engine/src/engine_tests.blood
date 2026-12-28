@@ -87,3 +87,12 @@ test "a broken kernel image is refused" {
         assert refused
     }
 }
+
+test "a future that could not run outranks one that failed" {
+    let passed = Outcome { future: 0, verdict: .Passed, clock: 0, ram: 0 }
+    let failed = Outcome { future: 1, verdict: .Failed, clock: 0, ram: 0 }
+    let broken = Outcome { future: 2, verdict: .Broken { why: .NoMemory }, clock: 0, ram: 0 }
+    assert exit_code([passed]) == 0
+    assert exit_code([passed, failed]) == 1
+    assert exit_code([failed, broken]) == 2
+}

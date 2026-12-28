@@ -57,8 +57,9 @@ priv fn swarm(s: Swarm, c: Checkpoint) -> u8 needs { Guest, std.tasks.Tasks, std
         shown += 1
     }
     if s.count - passed > shown { say("and ${s.count - passed - shown} more") }
+    let code = exit_code(outcomes)
     release(outcomes)
-    if passed == s.count { 0 } else { 1 }
+    code
 }
 
 priv fn replay(s: Swarm, c: Checkpoint, future: u32, times: u32) -> u8

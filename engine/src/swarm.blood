@@ -85,3 +85,13 @@ priv fn Swarm.outcome(s: Swarm, c: Checkpoint, future: u32) -> Outcome needs { G
 pub fn release(move outcomes: Vec<Outcome>) needs { Guest } {
     for o in outcomes { if o.ram != 0 { Guest.unmap(o.ram) } }
 }
+
+/// 0 when every future passed, 2 when any could not run, otherwise 1.
+pub fn exit_code(outcomes: Vec<Outcome>) -> u8 {
+    let code = 0u8
+    for o in outcomes {
+        if o.verdict is .Broken { .. } { return 2 }
+        if o.verdict != .Passed { code = 1 }
+    }
+    code
+}
