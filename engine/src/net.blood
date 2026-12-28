@@ -107,9 +107,9 @@ fn send_request(key: [u8; 32], to: str, kind: u8, body: [u8], end: u64) -> std.o
     needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
 {
     let now = std.sys.Clock.now()
-    let timeout = if end > now { end - now } else { 0 }
+    let wait = std.num.min(if end > now { end - now } else { 1 }, CONNECT_TIMEOUT)
     let addr = try { std.sys.SocketAddr.parse(to)? } catch { _ => fail refuse("addresses look like 10.0.0.1:7000") }
-    let limit = std.os.Timespec { sec: (std.num.min(timeout, CONNECT_TIMEOUT) / SECOND).to_i64(), nsec: 0 }
+    let limit = std.os.Timespec { sec: (wait / SECOND).to_i64(), nsec: (wait % SECOND).to_i64() }
     let fd = try { std.sys.Net.connect(addr, .Some(limit))? } catch { _ => fail broken("no connection to $to") }
     let out: Vec<u8> = [kind]
     out.push_bytes(body)
