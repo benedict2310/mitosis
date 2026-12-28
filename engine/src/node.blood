@@ -53,6 +53,8 @@ fn Resident.busy(r: Resident) -> bool {
     r.hold is .Running { .. } && !r.stopped && (!r.idle || r.input.len() > 0)
 }
 
+fn Resident.save_state(r: Resident, epoch: u64) -> (u64, u64, u64) { (epoch, machine.clock(r.board), r.input.len()) }
+
 /// Runs for up to `slice` guest instructions, typing one queued byte each time the guest is idle.
 priv fn Resident.turn(mut r: Resident, slice: u64) needs { Guest } {
     let m = r.lift()
@@ -180,22 +182,32 @@ priv fn Node.pack(n: Node, i: u64, from: u64) -> Vec<u8> needs { Guest } {
     out
 }
 
-/// Saves the next machine that is due. False when none is.
+/// Saves a machine that is running here.
+fn Node.save(mut n: Node, i: u64, epoch: u64) needs { Guest, Cluster } fails { WireError } {
+    let state = n.residents[i].save_state(epoch)
+    // Set first, so that a machine that cannot be saved goes to the back of the queue.
+    n.residents[i].save_at = Cluster.now() + SAVE_EVERY
+    Cluster.save(n.residents[i].name, n.run, epoch, n.pack(i, epoch)[..])?
+    n.residents[i].saved = state
+}
+
+/// Saves the machine that has been due the longest. False when none is.
 pub fn Node.save_next(mut n: Node) -> bool needs { Guest, Cluster } fails { WireError } {
     let now = Cluster.now()
     if !n.lease.valid(now) { return false }
+    let next: Option<(u64, u64)> = .None
     for i in 0..n.residents.len() {
         if n.residents[i].hold is .Running { epoch } {
-            let state = (epoch, machine.clock(n.residents[i].board), n.residents[i].input.len())
+            let due = n.residents[i].save_at
             let gained = n.residents[i].saved.0 != epoch
-            if state == n.residents[i].saved || (!gained && now < n.residents[i].save_at) { continue }
-            Cluster.save(n.residents[i].name, n.run, epoch, n.pack(i, epoch)[..])?
-            n.residents[i].saved = state
-            n.residents[i].save_at = now + SAVE_EVERY
-            return true
+            if n.residents[i].save_state(epoch) == n.residents[i].saved || (!gained && now < due) { continue }
+            if next is .Some((best, _)) && n.residents[best].save_at <= due { continue }
+            next = .Some((i, epoch))
         }
     }
-    false
+    let (i, epoch) = next ?? return false
+    n.save(i, epoch)?
+    true
 }
 
 pub enum Moved { Away { bytes: u64 }, Stayed { why: str } }

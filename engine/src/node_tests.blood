@@ -1,7 +1,7 @@
 namespace mitosis
 
 @derive(Copy, Eq)
-priv enum Fault { None, OfferLost, AnswerLost, DirectoryDown, DirectoryDownAfterOffer }
+priv enum Fault { None, OfferLost, AnswerLost, DirectoryDown, DirectoryDownAfterOffer, SaveFails }
 
 /// A directory in memory, the node that offers go to, and what the network does to them.
 priv struct Net {
@@ -30,6 +30,7 @@ priv layer Direct(net: std.sync.Shared<std.sync.Mutex<Net>>): Cluster {
         []
     }
     fn save(_name: str, _run: u64, _epoch: u64, copy: [u8]) fails { WireError } {
+        if fault_of(net) == .SaveFails { fail refuse("full") }
         std.sync.Shared.with_mutex<Net, ()>(net, |mut n: Net| -> () { n.copy = copy.to_vec() })
     }
     fn fetch(_name: str) -> Vec<u8> fails { WireError } {
@@ -299,5 +300,24 @@ test "the directory gives away machines only after their owner's lease" {
         assert again.claim("shop", 2, 1, true, LEASE)?
         std.sys.Fs.remove(copy_path(path, "shop"))?
         std.sys.Fs.remove(path)?
+    }
+}
+
+test "a machine that cannot be saved does not hold up the others" {
+    provide { Guest, std.sys.Host } {
+        let net = network()
+        defer { std.sync.Shared.release_mutex(move net) }
+        provide { Direct(net) } {
+            let a = boot_shop()?
+            a.start("cafe", std.sys.Fs.read(KERNEL)?[..], std.sys.Fs.read(BUGGY)?[..])?
+            set_fault(net, .SaveFails)
+            let failed = try { let _ = a.save_next()?; false } catch { WireError.Refused { .. } => true, e => fail e }
+            assert failed
+            set_fault(net, .None)
+            assert a.save_next()?
+            assert a.residents[0].saved.0 == 0 && a.residents[1].saved.0 == 1
+            assert a.save_next()? && !a.save_next()?
+            a.close()
+        }
     }
 }
