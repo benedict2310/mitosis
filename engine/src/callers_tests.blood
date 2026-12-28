@@ -1,0 +1,131 @@
+namespace mitosis
+
+priv fn test_keys() -> Keys { Keys { peer: role_key(.Peer, "nodes"), user: .Some(role_key(.User, "users")) } }
+
+priv fn role_of(key: [u8; 32]) -> Option<Role> fails { WireError } {
+    let frame = seal(key, "hello")
+    try { let (role, _) = open_head(test_keys(), frame[0..FRAME_HEAD])?; .Some(role) } catch { WireError.Unauthenticated => .None, e => fail e }
+}
+
+test "a frame proves its sender's role before the body is read" {
+    assert role_of(role_key(.Peer, "nodes"))? == .Some(.Peer)
+    assert role_of(role_key(.User, "users"))? == .Some(.User)
+    assert role_of(role_key(.User, "nodes"))? == .None
+    assert role_of(role_key(.Peer, "users"))? == .None
+    let frame = seal(role_key(.Peer, "nodes"), "hello")
+    frame[0] = 6
+    let refused = try { let _ = open_head(test_keys(), frame[0..FRAME_HEAD])?; false } catch { WireError.Unauthenticated => true, e => fail e }
+    assert refused
+}
+
+priv fn denied(mut n: Node, role: Role, kind: u8) -> bool needs { Guest, Cluster, std.sys.Clock } fails { WireError } {
+    try { let _ = n.handle(role, Fields.new([kind]))?; false } catch {
+        WireError.Refused { why } => why == "this token does not allow that"
+        WireError.Malformed => false
+        e => fail e
+    }
+}
+
+test "users cannot offer machines and nodes cannot give commands" {
+    provide { Guest, std.sys.Host } {
+        let net = network()
+        defer { std.sync.Shared.release_mutex(move net) }
+        provide { Direct(net) } {
+            let n = Node.new(1, BUILD)
+            assert denied(mut n, .User, OFFER)? && !denied(mut n, .Peer, OFFER)?
+            for kind in [START, TYPE, CONSOLE, MOVE, STATUS] {
+                assert denied(mut n, .Peer, kind)? && !denied(mut n, .User, kind)?
+            }
+        }
+    }
+}
+
+/// Gives callers one look, as a node with busy guests does.
+priv fn Callers.whole_request(mut c: Callers, listener: std.os.Fd) -> bool
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
+{
+    match c.next(listener, test_keys(), 0)? {
+        .Some(r) => match r { Request { fd, .. } => { std.sys.Net.close_quiet(move fd); true } }
+        .None => false
+    }
+}
+
+test "silent and slow callers do not hold up a real one" {
+    provide { std.sys.Host, std.os.Libc } {
+        let listener = listen("127.0.0.1:0", false)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let callers = Callers.new(listener)?
+        defer { callers.close() }
+        let silent: Vec<std.os.Fd> = Vec.new()
+        defer { silent.drain_with({ move fd: std.os.Fd => std.sys.Net.close_quiet(move fd) }) }
+        for i in 0..MAX_CALLERS + 20 {
+            silent.push(std.sys.Net.connect(to, .None)?)
+            assert !callers.whole_request(listener)?
+        }
+        assert callers.waiting.len() == MAX_CALLERS
+
+        let real = std.sys.Net.connect(to, .None)?
+        defer { std.sys.Net.close_quiet(move real) }
+        let frame = seal(role_key(.User, "users"), "hello")
+        std.sys.Net.send(real, frame[0..70])?
+        for _ in 0..5u8 { assert !callers.whole_request(listener)? }
+        std.sys.Net.send(real, frame[70..frame.len()])?
+        let begin = std.sys.Clock.now()
+        let got = callers.next(listener, test_keys(), begin + SECOND)?
+        assert std.sys.Clock.now() - begin < SECOND / 2
+        let whole = match got {
+            .Some(r) => match r { Request { fd, role, fields } => {
+                std.sys.Net.close_quiet(move fd)
+                role == .User && fields.rest() == std.bytes.of_str("hello")
+            } }
+            .None => false
+        }
+        assert whole
+    }
+}
+
+priv fn opens(key: [u8; 32], len: u32) -> bool fails { WireError } {
+    let head: Vec<u8> = []
+    put_u32(mut head, len)
+    head.push_bytes([0; 32])
+    let tag = std.hash.blake3_keyed(key, head[..])
+    head.push_bytes(tag)
+    try { let _ = open_head(test_keys(), head[..])?; true } catch { WireError.Malformed => false, e => fail e }
+}
+
+test "only nodes may send something as large as a machine" {
+    assert opens(role_key(.User, "users"), MAX_USER_FRAME)? && !opens(role_key(.User, "users"), MAX_USER_FRAME + 1)?
+    assert opens(role_key(.Peer, "nodes"), MAX_FRAME)? && !opens(role_key(.Peer, "nodes"), MAX_FRAME + 1)?
+}
+
+test "users leave room for nodes, and callers without a key never displace them" {
+    provide { std.sys.Host, std.os.Libc } {
+        let listener = listen("127.0.0.1:0", false)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let callers = Callers.new(listener)?
+        defer { callers.close() }
+        let users: Vec<std.os.Fd> = Vec.new()
+        defer { users.drain_with({ move fd: std.os.Fd => std.sys.Net.close_quiet(move fd) }) }
+        let slow = seal(role_key(.User, "users"), "hello")
+        for _ in 0..MAX_CALLERS {
+            let fd = std.sys.Net.connect(to, .None)?
+            let _ = try std.sys.Net.send(fd, slow[0..FRAME_HEAD])
+            users.push(move fd)
+            for _ in 0..3u8 { assert !callers.whole_request(listener)? }
+        }
+        assert callers.users() == MAX_USERS && callers.waiting.len() == MAX_USERS
+        for _ in 0..MAX_CALLERS {
+            users.push(std.sys.Net.connect(to, .None)?)
+            assert !callers.whole_request(listener)?
+        }
+        assert callers.users() == MAX_USERS && callers.waiting.len() == MAX_CALLERS
+        let node = std.sys.Net.connect(to, .None)?
+        defer { std.sys.Net.close_quiet(move node) }
+        std.sys.Net.send(node, seal(role_key(.Peer, "nodes"), "hello")[..])?
+        let whole = false
+        for _ in 0..5u8 { whole = whole || callers.whole_request(listener)? }
+        assert whole
+    }
+}

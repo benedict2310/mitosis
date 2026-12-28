@@ -51,7 +51,9 @@ Boot a machine on the first node, type half a command, move it, and finish the c
 
 `scripts/check_move.sh build/mitosis` does this and also kills the first node after the move.
 
-To use more than one computer, give every process the same secret with `--token-file`. A node refuses other addresses without it. The token stops callers who do not have it, but traffic is not encrypted and old messages can be sent again, so use a private network or WireGuard. Every node must run the same `mitosis` file, because a saved machine only loads in the build that made it.
+To use more than one computer, create two secrets. Give the directory and every node the first with `--node-token-file`, and every node the second with `--user-token-file`. Users pass the second with `--token-file`. A user can start, type into, read and move machines, but cannot change ownership or send a node a machine directly. Without both secrets, a node only accepts connections from its own computer.
+
+The secrets stop callers who do not have them, but traffic is not encrypted and old messages can be sent again, so use a private network or WireGuard. Every node must run the same `mitosis` file, because a saved machine only loads in the build that made it.
 
 Keep the directory's `--state` file. Without it, the directory forgets who owns what.
 

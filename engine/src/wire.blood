@@ -13,7 +13,8 @@ pub fn WireError.text(e: WireError) -> str {
 
 /// The most a frame may carry: every page of a guest, with room for its tables and console.
 pub const MAX_FRAME: u32 = 40 << 20
-pub const FRAME_HEAD: u64 = 36
+pub const FRAME_SIGNED: u64 = 36
+pub const FRAME_HEAD: u64 = 68
 
 /// Reads fields in the order `put_*` wrote them.
 pub struct Fields { priv bytes: Vec<u8>, priv at: u64 }
@@ -75,11 +76,14 @@ pub fn put_blob(mut out: Vec<u8>, bytes: [u8]) {
     out.push_bytes(bytes)
 }
 
-/// `body` behind its length and a keyed hash. Peers with another key are refused.
+/// A frame is the body's length and BLAKE3 hash, a keyed hash of those two, then the body. The
+/// receiver can check who is calling before it reads or stores the body.
 pub fn seal(key: [u8; 32], body: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(FRAME_HEAD + body.len())
     put_u32(mut out, body.len().to_u32())
-    out.push_bytes(std.hash.blake3_keyed(key, body))
+    out.push_bytes(std.hash.blake3(body))
+    let tag = std.hash.blake3_keyed(key, out[..])
+    out.push_bytes(tag)
     out.push_bytes(body)
     out
 }

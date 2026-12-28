@@ -3,7 +3,7 @@ namespace mitosis
 priv const SECOND: u64 = 1000000000
 priv const CONNECT_TIMEOUT: u64 = 2 * SECOND
 priv const CLAIM_TIMEOUT: u64 = 2 * SECOND
-priv const REQUEST_TIMEOUT: u64 = 5 * SECOND
+priv const ANSWER_TIMEOUT: u64 = 5 * SECOND
 /// Longer than a claim, so the target can finish claiming before the source gives up on it.
 priv const OFFER_TIMEOUT: u64 = 10 * SECOND
 pub const COMMAND_TIMEOUT: u64 = 20 * SECOND
@@ -19,12 +19,12 @@ pub const STATUS: u8 = 7
 priv const REPLY: u8 = 100
 priv const REFUSAL: u8 = 101
 
-priv fn broken(why: str) -> WireError { .Unreachable { why: why.clone() } }
+fn broken(why: str) -> WireError { .Unreachable { why: why.clone() } }
 
-priv fn note(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("mitosis: $line") }
+fn note(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("mitosis: $line") }
 
 /// The next connection, or nothing if it went away before it could be taken.
-priv fn next_caller(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Stdio } {
+fn next_caller(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Stdio } {
     try {
         let fd = std.sys.Net.accept_nonblocking(listener)?
         try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
@@ -59,7 +59,7 @@ priv fn send_frame(fd: std.os.Fd, key: [u8; 32], body: [u8], end: u64)
     }
 }
 
-/// Reads one frame and checks its key before anything looks inside.
+/// Reads the answer to a request sealed with `key`.
 priv fn recv_frame(fd: std.os.Fd, key: [u8; 32], end: u64) -> Fields
     needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
 {
@@ -70,15 +70,14 @@ priv fn recv_frame(fd: std.os.Fd, key: [u8; 32], end: u64) -> Fields
         let got = try { std.sys.Net.recv_upto(fd, mut rx, want - rx.len())? } catch {
             std.sys.IoError { kind, .. } => if kind is .WouldBlock { continue } else { fail broken("connection lost") }
         }
-        if got == 0 { fail broken("connection closed") }
+        if got == 0 { fail broken("connection closed; the token may be wrong") }
         if want == FRAME_HEAD && rx.len() == want {
-            let len = std.bytes.load_u32_le(rx.view_of(), 0)
-            if len == 0 || len > MAX_FRAME { fail .Malformed }
-            want += len.to_u64()
+            let (_, len) = open_head(Keys { peer: key, user: .None }, rx.view_of())?
+            want += len
         }
     }
     let body = rx.view_of()[FRAME_HEAD..want]
-    if !rx.view_of()[4..FRAME_HEAD].eq(std.hash.blake3_keyed(key, body)) { fail .Unauthenticated }
+    if !rx.view_of()[4..FRAME_SIGNED].eq(std.hash.blake3(body)) { fail .Malformed }
     Fields.new(body.to_vec())
 }
 
@@ -118,53 +117,56 @@ pub layer Tcp(key: [u8; 32], directory: str): Cluster needs { std.os.Libc, std.s
 
 priv fn answer(fd: std.os.Fd, key: [u8; 32], kind: u8, content: [u8])
     needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio }
- {
+{
     let out: Vec<u8> = [kind]
     out.push_bytes(content)
     // The caller may have gone. It has to cope with a lost answer anyway.
-    try { send_frame(fd, key, out[..], std.sys.Clock.now() + REQUEST_TIMEOUT)? } catch { e => note("lost an answer: ${e.text()}") }
+    try { send_frame(fd, key, out[..], std.sys.Clock.now() + ANSWER_TIMEOUT)? } catch { e => note("lost an answer: ${e.text()}") }
 }
 
-/// Opens a listener. Only this machine may connect unless there is a shared key.
+/// Opens a listener. Only this machine may connect unless callers need a secret token.
 pub fn listen(at: str, open: bool) -> std.os.Fd needs { std.sys.Net } fails { WireError, std.sys.IoError } {
     let addr = try { std.sys.SocketAddr.parse(at)? } catch { _ => fail refuse("addresses look like 10.0.0.1:7000") }
     if open && !at.starts_with("127.") && !at.starts_with("[::1]") {
-        fail refuse("listening on $at needs --token-file")
+        fail refuse("listening on $at needs token files")
     }
     let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
     try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
     fd
 }
 
-pub fn Directory.serve(mut d: Directory, listener: std.os.Fd, key: [u8; 32])
-    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { WireError }
+pub fn Directory.serve(mut d: Directory, listener: std.os.Fd, keys: Keys)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError }
 {
+    let callers = Callers.new(listener)?
+    defer { callers.close() }
     while true {
-        if !wait_ready(listener, std.os.POLLIN, std.sys.Clock.now() + SECOND)? { continue }
-        let fd = next_caller(listener) ?? continue
-        try {
-            let f = recv_frame(fd, key, std.sys.Clock.now() + REQUEST_TIMEOUT)?
-            if f.u8()? != CLAIM { fail .Malformed }
-            let name = f.text()?
-            let run = f.u64()?
-            let from = f.u64()?
-            f.end()?
-            let granted = d.claim(name, run, from)?
-            answer(fd, key, REPLY, [if granted { 1u8 } else { 0u8 }])
-        } catch {
-            WireError.Unauthenticated => note("refused a caller with a different token")
-            WireError.Unreachable { why } => note("lost a caller: $why")
-            WireError.Malformed | WireError.Refused { .. } => answer(fd, key, REFUSAL, "bad request")
-            std.sys.IoError { kind, .. } => answer(fd, key, REFUSAL, "the directory could not save: $kind")
-        }
-        std.sys.Net.close_quiet(move fd)
+        let request = callers.next(listener, keys, std.sys.Clock.now() + SECOND)? ?? continue
+        match request { Request { fd, role: _, fields: f } => {
+            try {
+                if f.u8()? != CLAIM { fail WireError.Malformed }
+                let name = f.text()?
+                let run = f.u64()?
+                let from = f.u64()?
+                f.end()?
+                let granted = d.claim(name, run, from)?
+                answer(fd, keys.peer, REPLY, [if granted { 1u8 } else { 0u8 }])
+            } catch {
+                std.sys.IoError { kind, .. } => answer(fd, keys.peer, REFUSAL, "the directory could not save: $kind")
+                WireError.Malformed | WireError.Unauthenticated | WireError.Unreachable { .. } | WireError.Refused { .. } =>
+                    answer(fd, keys.peer, REFUSAL, "bad request")
+            }
+            std.sys.Net.close_quiet(move fd)
+        } }
     }
 }
 
-priv fn Node.handle(mut n: Node, move f: Fields) -> Vec<u8>
+/// Nodes may only offer machines. Everything else is for users.
+fn Node.handle(mut n: Node, role: Role, move f: Fields) -> Vec<u8>
     needs { Guest, Cluster, std.sys.Clock } fails { WireError }
 {
     let kind = f.u8()?
+    if (kind == OFFER) != (role == .Peer) { fail refuse("this token does not allow that") }
     if kind == OFFER { n.accept(move f)?; return [] }
     if kind == STATUS { f.end()?; return std.bytes.of_str(n.status()) }
     let name = f.text()?
@@ -191,28 +193,27 @@ priv fn Node.handle(mut n: Node, move f: Fields) -> Vec<u8>
     }
 }
 
-pub fn Node.serve(mut n: Node, listener: std.os.Fd, key: [u8; 32])
-    needs { Guest, Cluster, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { WireError }
+pub fn Node.serve(mut n: Node, listener: std.os.Fd, keys: Keys)
+    needs { Guest, Cluster, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError }
 {
+    let callers = Callers.new(listener)?
+    defer { callers.close() }
     let retry = 0u64
     while true {
         let busy = n.turn(SLICE)
-        let now = std.sys.Clock.now()
-        if now >= retry {
+        if std.sys.Clock.now() >= retry {
             try { n.settle_all()? } catch { e => note("machines stay paused: ${e.text()}") }
             retry = std.sys.Clock.now() + RETRY
         }
-        if !wait_ready(listener, std.os.POLLIN, if busy { 0 } else { retry })? { continue }
-        let fd = next_caller(listener) ?? continue
-        try {
-            let f = recv_frame(fd, key, std.sys.Clock.now() + REQUEST_TIMEOUT)?
-            answer(fd, key, REPLY, n.handle(move f)?[..])
-        } catch {
-            WireError.Unauthenticated => note("refused a caller with a different token")
-            WireError.Refused { why } => answer(fd, key, REFUSAL, why)
-            WireError.Malformed => answer(fd, key, REFUSAL, "bad request")
-            WireError.Unreachable { why } => answer(fd, key, REFUSAL, "machine paused until its owner is known: $why")
-        }
-        std.sys.Net.close_quiet(move fd)
+        let request = callers.next(listener, keys, if busy { 0 } else { retry })? ?? continue
+        match request { Request { fd, role, fields } => {
+            let key = if role == .User { keys.user ?? keys.peer } else { keys.peer }
+            try { answer(fd, key, REPLY, n.handle(role, move fields)?[..]) } catch {
+                WireError.Refused { why } => answer(fd, key, REFUSAL, why)
+                WireError.Unreachable { why } => answer(fd, key, REFUSAL, "machine paused until its owner is known: $why")
+                WireError.Malformed | WireError.Unauthenticated => answer(fd, key, REFUSAL, "bad request")
+            }
+            std.sys.Net.close_quiet(move fd)
+        } }
     }
 }

@@ -123,7 +123,7 @@ A model check covers one machine, two nodes, two moves, and one restart of each 
 
 Current limits:
 
-- A node handles one request at a time. While it waits for another node, up to 10 seconds if the answer is lost, its other machines wait too.
+- Connecting callers never hold a node up, but it handles whole requests one at a time. While it waits for another node, up to 10 seconds if the answer is lost, its other machines wait too.
 - If the target restarts after claiming and before running the machine, the machine is lost.
 - There are no leases yet. A machine on a dead node cannot be restarted elsewhere until step 3 adds them.
 

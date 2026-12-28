@@ -1,0 +1,164 @@
+namespace mitosis
+
+/// Who sent a frame, proved by the key it was sealed with.
+@derive(Copy, Eq, Show)
+pub enum Role { Peer, User }
+
+/// The keys a server accepts. Each one allows only its own role's requests.
+pub struct Keys { pub peer: [u8; 32], pub user: Option<[u8; 32]> }
+
+/// Turns a secret into the key for one role, so the same bytes never serve as both keys.
+pub fn role_key(role: Role, secret: [u8]) -> [u8; 32] {
+    match role {
+        .Peer => std.hash.blake3_derive_key("mitosis 2026-12-28 node token", secret)
+        .User => std.hash.blake3_derive_key("mitosis 2026-12-28 user token", secret)
+    }
+}
+
+/// The role and body length that a frame's head proves, before any of the body is read.
+fn open_head(keys: Keys, head: [u8]) -> (Role, u64) fails { WireError } {
+    let tag = head[FRAME_SIGNED..FRAME_HEAD]
+    let role: Role = if tag.eq(std.hash.blake3_keyed(keys.peer, head[0..FRAME_SIGNED])) { .Peer }
+        else if keys.user is .Some(key) && tag.eq(std.hash.blake3_keyed(key, head[0..FRAME_SIGNED])) { .User }
+        else { fail .Unauthenticated }
+    let len = std.bytes.load_u32_le(head, 0)
+    if len == 0 || len > (if role == .Peer { MAX_FRAME } else { MAX_USER_FRAME }) { fail .Malformed }
+    (role, len.to_u64())
+}
+
+/// Enough for a kernel and an application, the most a user sends.
+priv const MAX_USER_FRAME: u32 = 2 << 20
+priv const MAX_CALLERS: u64 = 64
+/// Leaves places that only nodes, and callers yet to prove a key, can hold.
+priv const MAX_USERS: u64 = 48
+priv const HEAD_TIMEOUT: u64 = 5000000000
+priv const BODY_TIMEOUT: u64 = 10000000000
+priv const LISTENER: u64 = 0
+
+/// A connection whose request has not fully arrived.
+priv linear struct Caller {
+    priv fd: std.os.Fd
+    priv token: u64
+    priv rx: std.bytes.Bytes
+    priv role: Option<Role>
+    priv want: u64
+    priv end: u64
+}
+
+/// One whole request. `fd` still expects an answer.
+pub linear struct Request { pub fd: std.os.Fd, pub role: Role, pub fields: Fields }
+
+/// Everyone connecting to a server. None of them can hold the server up. One without a key
+/// costs it at most a frame head and never takes the place of one with a key. Users cannot fill
+/// the places nodes need.
+pub linear struct Callers {
+    priv poll: std.sys.Poller
+    priv waiting: Vec<Caller>
+    priv next_token: u64
+}
+
+pub fn Callers.new(listener: std.os.Fd) -> Callers needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    Callers { poll, waiting: Vec.new(), next_token: 1 }
+}
+
+/// Closing a connection also takes it out of the poll queue.
+priv fn Callers.drop_at(mut c: Callers, i: u64) needs { std.sys.Net } {
+    if c.waiting.try_remove(i) is .Some(caller) {
+        match caller { Caller { fd, .. } => std.sys.Net.close_quiet(move fd) }
+    }
+}
+
+/// Takes in a connection. When full, the one that has waited longest without a key makes room.
+priv fn Callers.admit(mut c: Callers, listener: std.os.Fd, now: u64)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Stdio }
+{
+    let fd = next_caller(listener) ?? return
+    if c.waiting.len() >= MAX_CALLERS {
+        match c.waiting.find_index({ w: Caller => w.role is .None }) {
+            .Some(i) => c.drop_at(i)
+            .None => { std.sys.Net.close_quiet(move fd); return }
+        }
+    }
+    let token = c.next_token
+    c.next_token += 1
+    try { std.sys.Poll.register_fd(mut c.poll, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))? } catch {
+        std.sys.IoError { kind, .. } => { note("could not watch a connection: $kind"); std.sys.Net.close_quiet(move fd); return }
+    }
+    c.waiting.push(Caller { fd, token, rx: std.bytes.Bytes.new(), role: .None, want: FRAME_HEAD, end: now + HEAD_TIMEOUT })
+}
+
+fn Callers.users(c: Callers) -> u64 {
+    let n = 0u64
+    for i in 0..c.waiting.len() { if c.waiting[i].role == .Some(.User) { n += 1 } }
+    n
+}
+
+/// Reads what has arrived. True once the request is whole.
+priv fn Caller.read(mut w: Caller, keys: Keys, now: u64) -> bool needs { std.sys.Net } fails { WireError } {
+    let got = try { std.sys.Net.recv_upto(w.fd, mut w.rx, w.want - w.rx.len())? } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { return false } else { fail broken("connection lost") }
+    }
+    if got == 0 { fail broken("connection closed") }
+    if w.rx.len() < w.want { return false }
+    if w.role is .Some(_) { return true }
+    let (role, len) = open_head(keys, w.rx.view_of())?
+    w.role = .Some(role)
+    w.want += len
+    w.end = now + BODY_TIMEOUT
+    false
+}
+
+/// The next whole request, or nothing once the clock passes `until`.
+pub fn Callers.next(mut c: Callers, listener: std.os.Fd, keys: Keys, until: u64) -> Option<Request>
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let now = std.sys.Clock.now()
+        let wake = until
+        let i = 0u64
+        while i < c.waiting.len() {
+            if c.waiting[i].end <= now { c.drop_at(i); continue }
+            wake = std.num.min(wake, c.waiting[i].end)
+            i += 1
+        }
+        let _ = std.sys.Poll.wait(mut c.poll, mut events, .Some(if wake > now { wake - now } else { 0 }))?
+        for e in events {
+            let token = e.token.raw
+            if token == LISTENER { c.admit(listener, now); continue }
+            let at = c.waiting.find_index({ w: Caller => w.token == token }) ?? continue
+            let whole = try { c.waiting[at].read(keys, now)? } catch {
+                why => { note("dropped a caller: ${why.text()}"); c.drop_at(at); continue }
+            }
+            if !whole {
+                if c.waiting[at].role == .Some(.User) && c.users() > MAX_USERS {
+                    note("dropped a caller: too many users")
+                    c.drop_at(at)
+                }
+                continue
+            }
+            if c.waiting.try_remove(at) is .Some(caller) {
+                match caller { Caller { fd, rx, role, .. } => {
+                    let body = rx.view_of()[FRAME_HEAD..rx.len()]
+                    if role is .Some(role) && rx.view_of()[4..FRAME_SIGNED].eq(std.hash.blake3(body)) {
+                        return .Some(Request { fd, role, fields: Fields.new(body.to_vec()) })
+                    }
+                    note("dropped a caller: damaged request")
+                    std.sys.Net.close_quiet(move fd)
+                } }
+            }
+        }
+        if std.sys.Clock.now() >= until { return .None }
+    }
+    .None
+}
+
+pub fn Callers.close(move c: Callers) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+    while c.waiting.len() > 0 { c.drop_at(0) }
+    match c { Callers { poll, waiting, .. } => {
+        try { std.sys.Poll.close(mut poll)? } catch { std.sys.IoError { kind, .. } => note("could not close the poll queue: $kind") }
+        waiting.drain_with({ move w: Caller => match w { Caller { fd, .. } => std.sys.Net.close_quiet(move fd) } })
+    } }
+}
