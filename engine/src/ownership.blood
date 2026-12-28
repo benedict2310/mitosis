@@ -1,0 +1,79 @@
+namespace mitosis
+
+/// Who may run a machine. Every change of owner raises `epoch` by one.
+/// `run` names one start of one node process, so a restarted node is a different owner.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Owner { pub run: u64, pub epoch: u64 }
+
+/// Takes the machine over from `from`. Repeating a granted claim is granted again.
+pub fn Owner.claim(mut o: Owner, run: u64, from: u64) -> bool {
+    if o.epoch == from {
+        o = Owner { run, epoch: from + 1 }
+        return true
+    }
+    o.run == run && o.epoch == from + 1
+}
+
+/// A machine nobody has started.
+pub const UNOWNED: Owner = Owner { run: 0, epoch: 0 }
+
+/// What one node knows about one machine. `epoch` is the newest one it has seen.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Hold {
+    /// Not here.
+    Gone { epoch: u64 }
+    /// The only state in which the guest may execute.
+    Running { epoch: u64 }
+    /// Frozen here. It must be claimed again before it runs, even on this node.
+    Paused { epoch: u64 }
+    /// A checkpoint from another node, checked but not running.
+    Ready { epoch: u64 }
+}
+
+/// Prepares a machine that has never run. It still has to be claimed, so a name starts only once.
+pub fn Hold.create(mut h: Hold) -> bool {
+    if h != (Hold.Gone { epoch: 0 }) { return false }
+    h = .Ready { epoch: 0 }
+    true
+}
+
+pub fn Hold.pause(mut h: Hold) -> bool {
+    match h {
+        .Running { epoch } => { h = .Paused { epoch }; true }
+        .Paused { .. } => true
+        .Gone { .. } | .Ready { .. } => false
+    }
+}
+
+/// Accepts a checkpoint frozen at `from`. An old one is refused, because the machine has moved on.
+pub fn Hold.offer(mut h: Hold, from: u64) -> bool {
+    match h {
+        .Running { .. } => return false
+        .Ready { epoch } => if from < epoch { return false }
+        .Gone { epoch } | .Paused { epoch } => if from <= epoch { return false }
+    }
+    h = .Ready { epoch: from }
+    true
+}
+
+/// The epoch to claim from, if this node has a frozen copy.
+pub fn Hold.claimable(h: Hold) -> Option<u64> {
+    match h {
+        .Paused { epoch } | .Ready { epoch } => .Some(epoch)
+        .Gone { .. } | .Running { .. } => .None
+    }
+}
+
+/// The directory granted a claim made at `from`. Ignored unless this node is still waiting for it.
+pub fn Hold.granted(mut h: Hold, from: u64) -> bool {
+    if h.claimable() != .Some(from) { return false }
+    h = .Running { epoch: from + 1 }
+    true
+}
+
+/// The directory refused a claim made at `from`: the copy frozen then is out of date.
+pub fn Hold.refused(mut h: Hold, from: u64) -> bool {
+    if h.claimable() != .Some(from) { return false }
+    h = .Gone { epoch: from }
+    true
+}
