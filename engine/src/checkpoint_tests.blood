@@ -1,0 +1,60 @@
+namespace mitosis
+
+priv const BUILD: [u8; 32] = [7; 32]
+
+priv fn load_error(bytes: [u8], build: [u8; 32]) -> Option<CheckpointError> needs { Guest } {
+    try {
+        let m = Machine.load(bytes, build)?
+        m.stop()
+        .None
+    } catch { e => .Some(e) }
+}
+
+/// Types the rest of `app`, then answers the output and the final state.
+priv fn finish(move m: Machine) -> (Vec<u8>, [u8; 32]) needs { Guest } fails { EngineError } {
+    try {
+        let out: Vec<u8> = []
+        for key in [112u8, 13u8] {
+            m.deliver(m.clock(), key)?
+            let _ = m.run(BOOT_LIMIT, mut out)
+        }
+        let digest = m.digest()
+        m.stop()
+        (out, digest)
+    } catch { e => { m.stop(); fail e } }
+}
+
+/// A machine stopped halfway through typing `app`, saved, and how the original then finished.
+priv fn saved_and_finished() -> (Vec<u8>, Vec<u8>, [u8; 32])
+    needs { Guest, std.sys.Fs } fails { EngineError, std.sys.IoError }
+{
+    let c = frozen(BUGGY)?
+    let m = try { c.fork()? } catch { e => { c.close(); fail e } }
+    c.close()
+    let saved = m.save(BUILD)
+    let (out, digest) = finish(move m)?
+    (saved, out, digest)
+}
+
+test "a machine saved mid-command finishes the same way after loading" {
+    provide { Guest, std.sys.Host } {
+        let (saved, out, digest) = saved_and_finished()?
+        let (copy_out, copy_digest) = finish(Machine.load(saved[..], BUILD)?)?
+        assert contains(out[..], " ok\n") && copy_out == out
+        assert copy_digest == digest
+    }
+}
+
+test "a damaged, truncated or foreign checkpoint is refused" {
+    provide { Guest, std.sys.Host } {
+        let (saved, _, _) = saved_and_finished()?
+        assert load_error(saved[..], [8; 32]) == .Some(.OtherBuild)
+        assert load_error(saved[0..saved.len() - 1], BUILD) == .Some(.Malformed)
+        assert load_error(saved[0..20], BUILD) == .Some(.Malformed)
+        for at in [HEAD + 8, HEAD + std.mem.size_of<machine.Board>(), saved.len() - 1] {
+            let bad = saved.clone()
+            bad[at] = bad[at] ^ 1
+            assert load_error(bad[..], BUILD) == .Some(.Corrupt)
+        }
+    }
+}

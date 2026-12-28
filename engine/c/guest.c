@@ -64,4 +64,13 @@ uint32_t guest_put_page(int32_t fd, uint32_t index, const uint8_t *page, size_t 
 
 void guest_close(int32_t fd) { close(fd); }
 
+/* Fills one page of a new machine. Returns 1 when the page was in range. */
+uint32_t guest_load_page(uint64_t ram, uint32_t index, const uint8_t *page, size_t len) {
+    if (index >= RAM / PAGE || len != PAGE) return 0;
+    memcpy(at(ram) + index * PAGE, page, PAGE);
+    return 1;
+}
+
+void guest_load_board(void *board, const uint8_t *bytes, size_t len) { memcpy(board, bytes, len); }
+
 void guest_board(const void *board, uint8_t *out, size_t len) { memcpy(out, board, len); }

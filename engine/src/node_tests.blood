@@ -1,0 +1,212 @@
+namespace mitosis
+
+@derive(Copy, Eq)
+priv enum Fault { None, OfferLost, AnswerLost, DirectoryDown, DirectoryDownAfterOffer }
+
+/// A directory in memory, the node that offers go to, and what the network does to them.
+priv struct Net {
+    priv owners: std.Map<str, Owner>
+    priv target: Node
+    priv fault: Fault
+    priv last_offer: Vec<u8>
+}
+
+priv fn fault_of(net: std.sync.Shared<std.sync.Mutex<Net>>) -> Fault {
+    std.sync.Shared.with_mutex<Net, Fault>(net, |mut n: Net| -> Fault { n.fault })
+}
+
+priv fn set_fault(net: std.sync.Shared<std.sync.Mutex<Net>>, fault: Fault) {
+    std.sync.Shared.with_mutex<Net, ()>(net, |mut n: Net| -> () { n.fault = fault })
+}
+
+priv layer Direct(net: std.sync.Shared<std.sync.Mutex<Net>>): Cluster {
+    fn claim(name: str, run: u64, from: u64) -> bool fails { WireError } {
+        if fault_of(net) == .DirectoryDown { fail .Unreachable { why: "down" } }
+        std.sync.Shared.with_mutex<Net, bool>(net, |mut n: Net| -> bool {
+            let owner = n.owners.get(name) ?? UNOWNED
+            let granted = owner.claim(run, from)
+            n.owners.insert(name.clone(), owner)
+            granted
+        })
+    }
+    fn offer(_to: str, _offer: [u8]) fails { WireError } { fail .Unreachable { why: "no route" } }
+}
+
+/// Takes the target node out of the lock, because it calls the directory while it works.
+priv fn take_target(net: std.sync.Shared<std.sync.Mutex<Net>>) -> Node {
+    std.sync.Shared.with_mutex<Net, Node>(net, |mut n: Net| -> Node { std.mem.replace(mut n.target, move Node.new(0, [0; 32])) })
+}
+
+priv fn put_target(net: std.sync.Shared<std.sync.Mutex<Net>>, move node: Node) {
+    std.sync.Shared.with_mutex<Net, ()>(net, |mut n: Net| -> () { n.target = node })
+}
+
+priv fn deliver_offer(net: std.sync.Shared<std.sync.Mutex<Net>>, offer: [u8]) needs { Guest } fails { WireError } {
+    let t = take_target(net)
+    try { provide { Direct(net) } { t.accept(Fields.new(offer.to_vec()))? } } catch { e => { put_target(net, move t); fail e } }
+    put_target(net, move t)
+}
+
+priv layer Faulty(net: std.sync.Shared<std.sync.Mutex<Net>>): Cluster needs { Guest } {
+    fn claim(name: str, run: u64, from: u64) -> bool fails { WireError } {
+        provide { Direct(net) } { Cluster.claim(name, run, from)? }
+    }
+    fn offer(_to: str, offer: [u8]) fails { WireError } {
+        std.sync.Shared.with_mutex<Net, ()>(net, |mut n: Net| -> () { n.last_offer = offer.to_vec() })
+        let fault = fault_of(net)
+        if fault == .OfferLost { fail .Unreachable { why: "lost" } }
+        deliver_offer(net, offer)?
+        if fault == .DirectoryDownAfterOffer { set_fault(net, .DirectoryDown) }
+        if fault != .None { fail .Unreachable { why: "answer lost" } }
+    }
+}
+
+priv fn network() -> std.sync.Shared<std.sync.Mutex<Net>> {
+    std.sync.Shared.new_mutex<Net>(Net { owners: std.Map.new(), target: Node.new(2, BUILD), fault: .None, last_offer: [] })
+}
+
+priv fn boot_shop() -> Node needs { Guest, Cluster, std.sys.Fs } fails { WireError, std.sys.IoError } {
+    let a = Node.new(1, BUILD)
+    a.start("shop", std.sys.Fs.read(KERNEL)?[..], std.sys.Fs.read(BUGGY)?[..])?
+    a.type_text("shop", "ap")?
+    while a.turn(SLICE) {}
+    a
+}
+
+priv fn Node.close(mut n: Node) needs { Guest } {
+    for i in 0..n.residents.len() { n.residents[i].drop_guest() }
+}
+
+priv fn runs(n: Node) -> bool { n.find("shop") is .Some(i) && n.residents[i].hold is .Running { .. } }
+priv fn target_runs(net: std.sync.Shared<std.sync.Mutex<Net>>) -> bool {
+    std.sync.Shared.with_mutex<Net, bool>(net, |mut n: Net| -> bool { runs(n.target) })
+}
+
+priv fn settled_state(mut n: Node) -> [u8; 32] needs { Guest } {
+    while n.turn(SLICE) {}
+    let m = n.residents[0].lift()
+    let digest = m.digest()
+    let _ = m.detach()
+    digest
+}
+
+priv fn finish_on(mut n: Node) -> str needs { Guest, Cluster } fails { WireError } {
+    n.type_text("shop", "p\r")?
+    while n.turn(SLICE) {}
+    std.text.from_utf8_lossy(n.console("shop")?[..])
+}
+
+test "a machine moves mid-command and keeps its console" {
+    provide { Guest, std.sys.Host } {
+        let net = network()
+        defer { std.sync.Shared.release_mutex(move net) }
+        provide { Faulty(net) } {
+            let a = boot_shop()?
+            assert a.move_to("shop", "b")? is .Away { .. }
+            assert !runs(a) && target_runs(net)
+            let t = take_target(net)
+            let text = finish_on(mut t)?
+            t.close()
+            assert text.contains("app") && text.contains(" ok\n")
+            a.close()
+        }
+    }
+}
+
+test "a move between two turns of a computing guest changes nothing" {
+    provide { Guest, std.sys.Host } {
+        let ends: Vec<[u8; 32]> = []
+        for moves in [false, true] {
+            let net = network()
+            defer { std.sync.Shared.release_mutex(move net) }
+            provide { Faulty(net) } {
+                let a = boot_shop()?
+                a.type_text("shop", "p\r")?
+                assert a.turn(2000)
+                assert a.residents[0].busy() && !a.residents[0].idle
+                if moves {
+                    assert a.move_to("shop", "b")? is .Away { .. }
+                    let t = take_target(net)
+                    ends.push(settled_state(mut t))
+                    t.close()
+                } else { ends.push(settled_state(mut a)) }
+                a.close()
+            }
+        }
+        assert ends[0] == ends[1]
+    }
+}
+
+test "a lost offer leaves the machine running where it was" {
+    provide { Guest, std.sys.Host } {
+        let net = network()
+        defer { std.sync.Shared.release_mutex(move net) }
+        provide { Faulty(net) } {
+            let a = boot_shop()?
+            set_fault(net, .OfferLost)
+            assert a.move_to("shop", "b")? is .Stayed { .. }
+            assert runs(a) && !target_runs(net)
+            // The lost offer turns up after the machine has moved on.
+            let late = std.sync.Shared.with_mutex<Net, Vec<u8>>(net, |mut n: Net| -> Vec<u8> { n.last_offer.clone() })
+            let refused = try { deliver_offer(net, late[..])?; false } catch { WireError.Refused { .. } => true, e => fail e }
+            assert refused && !target_runs(net)
+            assert finish_on(mut a)?.contains(" ok\n")
+            a.close()
+        }
+    }
+}
+
+test "a lost answer does not leave two copies running" {
+    provide { Guest, std.sys.Host } {
+        let net = network()
+        defer { std.sync.Shared.release_mutex(move net) }
+        provide { Faulty(net) } {
+            let a = boot_shop()?
+            set_fault(net, .AnswerLost)
+            assert a.move_to("shop", "b")? is .Away { .. }
+            assert !runs(a) && target_runs(net)
+            a.close()
+        }
+    }
+}
+
+test "a source that cannot ask who won stays paused until it can" {
+    provide { Guest, std.sys.Host } {
+        let net = network()
+        defer { std.sync.Shared.release_mutex(move net) }
+        provide { Faulty(net) } {
+            let a = boot_shop()?
+            set_fault(net, .DirectoryDownAfterOffer)
+            let unknown = try { let _ = a.move_to("shop", "b")?; false } catch { WireError.Unreachable { .. } => true, e => fail e }
+            assert unknown && !runs(a) && a.residents[0].ram != 0 && target_runs(net)
+            set_fault(net, .None)
+            a.settle_all()?
+            assert !runs(a) && a.residents[0].ram == 0 && target_runs(net)
+            a.close()
+        }
+    }
+}
+
+test "a restarted directory remembers its grants" {
+    provide { std.sys.Host } {
+        let path = "/tmp/mitosis-directory-${std.sys.Clock.now()}"
+        let first = Directory.open(path)?
+        assert first.claim("shop", 1, 0)?
+        assert first.claim("shop", 2, 1)?
+        let again = Directory.open(path)?
+        assert again.claim("shop", 2, 1)?
+        assert !again.claim("shop", 1, 1)? && !again.claim("shop", 3, 0)?
+        std.sys.Fs.remove(path)?
+    }
+}
+
+test "two directories cannot share a state file" {
+    provide { std.sys.Host } {
+        let path = "/tmp/mitosis-lock-${std.sys.Clock.now()}"
+        let held = lock_state(path)?
+        defer { std.sys.close_quiet(move held) }
+        let refused = try { std.sys.close_quiet(move lock_state(path)?); false } catch { WireError.Refused { .. } => true, e => fail e }
+        std.sys.Fs.remove("$path.lock")?
+        assert refused
+    }
+}

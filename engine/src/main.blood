@@ -1,18 +1,74 @@
 namespace mitosis
 
 @derive(cli.Command)
-priv struct Cli {
-    @cli.Command(help: "BloodOS kernel image") kernel: str,
-    @cli.Command(help: "application image, run in the guest as `app`") app: str,
-    @cli.Command(default: "ap", help: "typed before the machine is frozen") before: str,
-    @cli.Command(default: "p", help: "typed by each future, then Enter") after: str,
-    @cli.Command(default: " ok\n", help: "output that marks a healthy future") pass: str,
-    @cli.Command(default: "10000", value_name: "N", help: "futures to run") futures: u32,
-    @cli.Command(default: "0", value_name: "N", help: "number of the first future") start: u32,
-    @cli.Command(default: "7919", value_name: "N", help: "guest instructions between futures") spacing: u64,
-    @cli.Command(help: "keep all futures in memory until the last one finishes") hold: bool,
-    @cli.Command(value_name: "N", help: "replay this future instead of running a swarm") replay: Option<u32>,
-    @cli.Command(default: "100", value_name: "N", help: "times to replay it") times: u32,
+priv enum Cli {
+    @cli.Command(root: true, help: "Fork a machine and run every future")
+    Swarm {
+        @cli.Command(help: "BloodOS kernel image") kernel: str,
+        @cli.Command(help: "application image, run in the guest as `app`") app: str,
+        @cli.Command(default: "ap", help: "typed before the machine is frozen") before: str,
+        @cli.Command(default: "p", help: "typed by each future, then Enter") after: str,
+        @cli.Command(default: " ok\n", help: "output that marks a healthy future") pass: str,
+        @cli.Command(default: "10000", value_name: "N", help: "futures to run") futures: u32,
+        @cli.Command(default: "0", value_name: "N", help: "number of the first future") start: u32,
+        @cli.Command(default: "7919", value_name: "N", help: "guest instructions between futures") spacing: u64,
+        @cli.Command(help: "keep all futures in memory until the last one finishes") hold: bool,
+        @cli.Command(value_name: "N", help: "replay this future instead of running a swarm") replay: Option<u32>,
+        @cli.Command(default: "100", value_name: "N", help: "times to replay it") times: u32,
+    },
+    @cli.Command(help: "Keep the record of which node owns each machine")
+    Directory {
+        @cli.Command(value_name: "ADDR", help: "address to listen on") listen: str,
+        @cli.Command(value_name: "FILE", help: "where owners are saved") state: str,
+        @cli.Command(value_name: "FILE", help: "file holding the secret every node shares") token_file: Option<str>,
+    },
+    @cli.Command(help: "Run machines on this computer")
+    Node {
+        @cli.Command(value_name: "ADDR", help: "address to listen on") listen: str,
+        @cli.Command(value_name: "ADDR", help: "address of the directory") directory: str,
+        @cli.Command(value_name: "FILE", help: "file holding the secret every node shares") token_file: Option<str>,
+    },
+    @cli.Command(help: "Boot a machine on a node")
+    Start {
+        @cli.Command(value_name: "ADDR", help: "the node to ask") node: str,
+        @cli.Command(help: "BloodOS kernel image") kernel: str,
+        @cli.Command(help: "application image, run in the guest as `app`") app: str,
+        @cli.Command(positional: true, help: "machine name") name: str,
+        @cli.Command(value_name: "FILE", help: "file holding the secret every node shares") token_file: Option<str>,
+    },
+    @cli.Command(help: "Type into a machine")
+    Type {
+        @cli.Command(value_name: "ADDR", help: "the node to ask") node: str,
+        @cli.Command(positional: true, help: "machine name") name: str,
+        @cli.Command(positional: true, help: "text to type") text: str,
+        @cli.Command(help: "press Enter afterwards") enter: bool,
+        @cli.Command(value_name: "FILE", help: "file holding the secret every node shares") token_file: Option<str>,
+    },
+    @cli.Command(help: "Show a machine's recent output")
+    Console {
+        @cli.Command(value_name: "ADDR", help: "the node to ask") node: str,
+        @cli.Command(positional: true, help: "machine name") name: str,
+        @cli.Command(value_name: "FILE", help: "file holding the secret every node shares") token_file: Option<str>,
+    },
+    @cli.Command(help: "Move a running machine to another node")
+    Move {
+        @cli.Command(value_name: "ADDR", help: "the node to ask") node: str,
+        @cli.Command(positional: true, help: "machine name") name: str,
+        @cli.Command(value_name: "ADDR", help: "the node to move it to") to: str,
+        @cli.Command(value_name: "FILE", help: "file holding the secret every node shares") token_file: Option<str>,
+    },
+    @cli.Command(help: "List the machines on a node")
+    Status {
+        @cli.Command(value_name: "ADDR", help: "the node to ask") node: str,
+        @cli.Command(value_name: "FILE", help: "file holding the secret every node shares") token_file: Option<str>,
+    },
+}
+
+/// The options of a swarm run.
+priv struct SwarmArgs {
+    priv kernel: str, priv app: str, priv before: str, priv after: str, priv pass: str,
+    priv futures: u32, priv start: u32, priv spacing: u64, priv hold: bool,
+    priv replay: Option<u32>, priv times: u32,
 }
 
 priv const MAX_SHOWN: u32 = 20
@@ -83,7 +139,7 @@ priv fn replay(s: Swarm, c: Checkpoint, future: u32, times: u32) -> u8
     if same == times { 0 } else { 1 }
 }
 
-priv fn run(args: Cli) -> u8 needs { Guest, std.sys.Host, std.tasks.Tasks } fails { EngineError, std.sys.IoError } {
+priv fn run_swarm(args: SwarmArgs) -> u8 needs { Guest, std.sys.Host, std.tasks.Tasks } fails { EngineError, std.sys.IoError } {
     let kernel = std.sys.Fs.read(args.kernel)?
     let app = std.sys.Fs.read(args.app)?
     let c = prepare(kernel[..], app[..], args.before)?
@@ -109,14 +165,89 @@ priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
     2
 }
 
+/// Without a token every peer uses the same well-known key, and `listen` allows only this machine.
+priv fn read_key(token_file: Option<str>) -> [u8; 32] needs { std.sys.Fs } fails { std.sys.IoError, WireError } {
+    let token: Vec<u8> = match token_file { .Some(path) => std.sys.Fs.read(path)?, .None => return [0; 32] }
+    if token.len() < 16 { fail refuse("the token file needs at least 16 bytes") }
+    std.hash.blake3(token[..])
+}
+
+priv fn ask(node: str, token_file: Option<str>, kind: u8, body: [u8]) -> u8
+    needs { std.os.Libc, std.sys.Host } fails { std.sys.IoError, WireError }
+{
+    let reply = call(read_key(token_file)?, node, kind, body, COMMAND_TIMEOUT)?
+    std.sys.Stdio.write_out(std.text.from_utf8_lossy(reply[..]))?
+    0
+}
+
+priv fn named(name: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    put_blob(mut body, name)
+    body
+}
+
+priv fn run(move args: Cli) -> u8
+    needs { Guest, std.os.Libc, std.sys.Host, std.sys.Random, std.tasks.Tasks }
+    fails { EngineError, WireError, std.sys.IoError, std.os.Errno }
+{
+    match args {
+        .Swarm { kernel, app, before, after, pass, futures, start, spacing, hold, replay, times } =>
+            run_swarm(SwarmArgs { kernel, app, before, after, pass, futures, start, spacing, hold, replay, times })?
+        .Directory { listen: at, state, token_file } => {
+            let key = read_key(token_file)?
+            let held = lock_state(state)?
+            defer { std.sys.close_quiet(move held) }
+            let d = Directory.open(state)?
+            let fd = listen(at, token_file is .None)?
+            defer { std.sys.Net.close_quiet(move fd) }
+            say("directory listening on $at")
+            d.serve(fd, key)?
+            0
+        }
+        .Node { listen: at, directory, token_file } => {
+            let key = read_key(token_file)?
+            // Machine bytes follow this program's own layout, so only an identical program may load them.
+            let build = std.hash.blake3(std.sys.Fs.read("/proc/self/exe")?[..])
+            let n = Node.new(std.bytes.load_u64_le(std.sys.Random.bytes(8)?[..], 0), build)
+            let fd = listen(at, token_file is .None)?
+            defer { std.sys.Net.close_quiet(move fd) }
+            say("node listening on $at, build ${std.enc.hex_32(build)}")
+            provide { Tcp(key, directory) } { n.serve(fd, key)? }
+            0
+        }
+        .Start { node, kernel, app, name, token_file } => {
+            let body = named(name)
+            put_blob(mut body, std.sys.Fs.read(kernel)?[..])
+            put_blob(mut body, std.sys.Fs.read(app)?[..])
+            ask(node, token_file, START, body[..])?
+        }
+        .Type { node, name, text, enter, token_file } => {
+            let body = named(name)
+            put_blob(mut body, if enter { "$text\r" } else { text })
+            ask(node, token_file, TYPE, body[..])?
+        }
+        .Console { node, name, token_file } => ask(node, token_file, CONSOLE, named(name)[..])?
+        .Move { node, name, to, token_file } => {
+            let body = named(name)
+            put_blob(mut body, to)
+            ask(node, token_file, MOVE, body[..])?
+        }
+        .Status { node, token_file } => ask(node, token_file, STATUS, [])?
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { Guest, std.tasks.PoolTasks } {
+    provide { Guest, std.os.Libc, std.sys.Random.Live, std.tasks.PoolTasks } {
         let args: Cli = try { cli.try_parse_env_as<Cli>("mitosis", "")? } catch { u => return cli.report(u) }
-        try { run(args)? } catch {
+        try { run(move args)? } catch {
             EngineError.NoMemory => complain("out of memory or file handles")
             EngineError.BadImage => complain("the kernel or app did not boot to an idle shell")
             EngineError.InputRefused => complain("the guest stopped accepting input")
-            std.sys.IoError { kind, .. } => complain("could not read an image: $kind")
+            WireError.Malformed => complain(WireError.Malformed.text())
+            WireError.Unauthenticated => complain(WireError.Unauthenticated.text())
+            WireError.Unreachable { why } | WireError.Refused { why } => complain(why)
+            std.os.Errno { code } => complain("system error $code")
+            std.sys.IoError { kind, path } => complain("$kind $path")
         }
     }
 }

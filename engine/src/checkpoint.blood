@@ -1,0 +1,73 @@
+namespace mitosis
+
+/// A checkpoint as bytes, all integers little-endian:
+///   magic "MTC1", build hash [32], board length u32, page count u32, board,
+///   then an index u32 and BLAKE3 hash [32] for each non-zero page, in rising order,
+///   then a BLAKE3 hash [32] of everything above, which names the checkpoint,
+///   then the pages.
+priv const MAGIC: str = "MTC1"
+priv const HEAD: u64 = 44
+priv const ENTRY: u64 = 36
+
+@derive(Copy, Eq, Show)
+pub enum CheckpointError { Malformed, OtherBuild, Corrupt, NoMemory }
+
+/// Writes the whole machine. `build` identifies this program: only the same build may load it.
+pub fn Machine.save(m: Machine, build: [u8; 32]) -> Vec<u8> needs { Guest } {
+    let page: Vec<u8> = Vec.filled(PAGE, 0)
+    let table: Vec<u8> = []
+    let data: Vec<u8> = []
+    let count = 0u32
+    for i in 0..PAGES {
+        if Guest.page(m.ram, i, mut page[..]) == 0 { continue }
+        put_u32(mut table, i)
+        table.push_bytes(std.hash.blake3(page[..]))
+        data.push_bytes(page[..])
+        count += 1
+    }
+    let board: Vec<u8> = Vec.filled(std.mem.size_of<machine.Board>(), 0)
+    Guest.board(m.board, mut board[..])
+    let out: Vec<u8> = Vec.with_capacity(HEAD + board.len() + table.len() + 32 + data.len())
+    out.push_bytes(MAGIC)
+    out.push_bytes(build)
+    put_u32(mut out, board.len().to_u32())
+    put_u32(mut out, count)
+    out.push_bytes(board[..])
+    out.push_bytes(table[..])
+    let name = std.hash.blake3(out[..])
+    out.push_bytes(name)
+    out.push_bytes(data[..])
+    out
+}
+
+/// Checks every size, page number and hash before any guest memory is created.
+pub fn Machine.load(bytes: [u8], build: [u8; 32]) -> Machine needs { Guest } fails { CheckpointError } {
+    let size = std.mem.size_of<machine.Board>()
+    if bytes.len() < HEAD || !bytes[0..4].eq(MAGIC) { fail .Malformed }
+    if !bytes[4..36].eq(build) { fail .OtherBuild }
+    let count = std.bytes.load_u32_le(bytes, 40)
+    if std.bytes.load_u32_le(bytes, 36).to_u64() != size || count > PAGES { fail .Malformed }
+    let table = HEAD + size
+    let name = table + count.to_u64() * ENTRY
+    let data = name + 32
+    if bytes.len() != data + count.to_u64() * PAGE { fail .Malformed }
+    if !bytes[name..data].eq(std.hash.blake3(bytes[0..name])) { fail .Corrupt }
+    let next = 0u32
+    for k in 0..count.to_u64() {
+        let entry = table + k * ENTRY
+        let index = std.bytes.load_u32_le(bytes, entry)
+        if index < next || index >= PAGES { fail .Malformed }
+        next = index + 1
+        let from = data + k * PAGE
+        if !bytes[entry + 4..entry + ENTRY].eq(std.hash.blake3(bytes[from..from + PAGE])) { fail .Corrupt }
+    }
+    let ram = Guest.map(-1)
+    if ram == 0 { fail .NoMemory }
+    for k in 0..count.to_u64() {
+        let from = data + k * PAGE
+        let _ = Guest.load_page(ram, std.bytes.load_u32_le(bytes, table + k * ENTRY), bytes[from..from + PAGE])
+    }
+    let board = machine.Board {}
+    Guest.load_board(mut board, bytes[HEAD..table])
+    Machine { board, ram }
+}

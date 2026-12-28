@@ -1,0 +1,85 @@
+namespace mitosis
+
+@derive(Eq, Show)
+pub enum WireError { Malformed, Unauthenticated, Unreachable { why: str }, Refused { why: str } }
+
+pub fn WireError.text(e: WireError) -> str {
+    match e {
+        .Malformed => "the other side sent something unreadable"
+        .Unauthenticated => "the other side has a different token"
+        .Unreachable { why } | .Refused { why } => why.clone()
+    }
+}
+
+/// The most a frame may carry: every page of a guest, with room for its tables and console.
+pub const MAX_FRAME: u32 = 40 << 20
+pub const FRAME_HEAD: u64 = 36
+
+/// Reads fields in the order `put_*` wrote them.
+pub struct Fields { priv bytes: Vec<u8>, priv at: u64 }
+
+pub fn Fields.new(move bytes: Vec<u8>) -> Fields { Fields { bytes, at: 0 } }
+
+pub fn Fields.skip(mut f: Fields, len: u64) -> u64 fails { WireError } {
+    if len > f.bytes.len() - f.at { fail .Malformed }
+    let from = f.at
+    f.at += len
+    from
+}
+
+pub fn Fields.u8(mut f: Fields) -> u8 fails { WireError } {
+    let at = f.skip(1)?
+    f.bytes[at]
+}
+
+/// Everything not read yet.
+pub fn Fields.rest(f: Fields) -> Vec<u8> { f.bytes[f.at..f.bytes.len()].to_vec() }
+
+pub fn Fields.u32(mut f: Fields) -> u32 fails { WireError } {
+    let at = f.skip(4)?
+    std.bytes.load_u32_le(f.bytes[..], at)
+}
+
+pub fn Fields.u64(mut f: Fields) -> u64 fails { WireError } {
+    let at = f.skip(8)?
+    std.bytes.load_u64_le(f.bytes[..], at)
+}
+
+pub fn Fields.blob(mut f: Fields) -> Vec<u8> fails { WireError } {
+    let len = f.u32()?.to_u64()
+    let at = f.skip(len)?
+    f.bytes[at..at + len].to_vec()
+}
+
+pub fn Fields.text(mut f: Fields) -> str fails { WireError } {
+    let bytes = f.blob()?
+    try { std.text.from_utf8(bytes)? } catch { _ => fail .Malformed }
+}
+
+pub fn Fields.end(f: Fields) fails { WireError } { if f.at != f.bytes.len() { fail .Malformed } }
+
+pub fn put_u32(mut out: Vec<u8>, v: u32) {
+    let at = out.len()
+    for _ in 0..4u8 { out.push(0) }
+    std.bytes.store_u32_le_slice(mut out[..], at, v)
+}
+
+pub fn put_u64(mut out: Vec<u8>, v: u64) {
+    let at = out.len()
+    for _ in 0..8u8 { out.push(0) }
+    std.bytes.store_u64_le_slice(mut out[..], at, v)
+}
+
+pub fn put_blob(mut out: Vec<u8>, bytes: [u8]) {
+    put_u32(mut out, bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+/// `body` behind its length and a keyed hash. Peers with another key are refused.
+pub fn seal(key: [u8; 32], body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(FRAME_HEAD + body.len())
+    put_u32(mut out, body.len().to_u32())
+    out.push_bytes(std.hash.blake3_keyed(key, body))
+    out.push_bytes(body)
+    out
+}

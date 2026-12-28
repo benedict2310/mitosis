@@ -2,13 +2,14 @@
 
 A cluster that forks, moves and rewinds running [BloodOS](https://github.com/x-ryoppippi/bloodos) machines, written in [Blood](https://github.com/anomalyco/blood). The full plan is in [docs/design.md](docs/design.md).
 
-The fork engine (step 1) works on one machine. Nodes, moving machines and the control plane are not built yet.
+The fork engine (step 1) works, and a running machine can move between two nodes (step 2). The move has been tested between processes and between separate network stacks on one computer, not yet between two computers. Swarms across nodes and the control plane are not built yet.
 
 ## Try it
 
 You need Linux, Blood 0.0.25, and Clang and lld 18 or 21.
 
 ```sh
+blood pkg fetch
 blood build mitosis.main --release -o build/mitosis
 ./build/mitosis --kernel guest/kernel.elf --app guest/rare_window.elf
 ```
@@ -28,11 +29,38 @@ Replay that crash 100 times and compare all memory, CPU and device state:
 
 Run `guest/rare_window_fixed.elf` to see every future pass. By default, a future's memory is freed as soon as it finishes. Add `--hold` to keep all of them in memory until the last one finishes. The exit code is 0 when every future passes or every replay matches, 1 when not, and 2 on an error.
 
+## Move a machine
+
+Start a directory, which records who owns each machine, and two nodes:
+
+```sh
+./build/mitosis directory --listen 127.0.0.1:7100 --state owners &
+./build/mitosis node --listen 127.0.0.1:7101 --directory 127.0.0.1:7100 &
+./build/mitosis node --listen 127.0.0.1:7102 --directory 127.0.0.1:7100 &
+```
+
+Boot a machine on the first node, type half a command, move it, and finish the command on the second:
+
+```sh
+./build/mitosis start --node 127.0.0.1:7101 --kernel guest/kernel.elf --app guest/rare_window_fixed.elf shop
+./build/mitosis type --node 127.0.0.1:7101 shop ap
+./build/mitosis move --node 127.0.0.1:7101 shop --to 127.0.0.1:7102
+./build/mitosis type --node 127.0.0.1:7102 shop p --enter
+./build/mitosis console --node 127.0.0.1:7102 shop
+```
+
+`scripts/check_move.sh build/mitosis` does this and also kills the first node after the move.
+
+To use more than one computer, give every process the same secret with `--token-file`. A node refuses other addresses without it. The token stops callers who do not have it, but traffic is not encrypted and old messages can be sent again, so use a private network or WireGuard. Every node must run the same `mitosis` file, because a saved machine only loads in the build that made it.
+
+Keep the directory's `--state` file. Without it, the directory forgets who owns what.
+
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `engine/src` | The engine and command line |
+| `engine/src` | The engine, nodes, directory and command line |
+| `engine/src/ownership.blood` | The rules for who may run a machine, and their model check beside it |
 | `engine/c/guest.c` | Copy-on-write guest memory, which needs `mmap` |
 | `vendor/bloodos` | Pinned BloodOS interpreter |
 | `guest` | Kernel and demo app images, with the app sources |

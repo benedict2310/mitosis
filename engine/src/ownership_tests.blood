@@ -1,0 +1,181 @@
+namespace mitosis
+
+/// Explores every order of events for one machine, two nodes and one directory.
+/// A sent message stays in the network for ever, so it can arrive late, repeatedly or never.
+/// A restarted node forgets everything and gets a new run number.
+priv const LAST_EPOCH: u64 = 3
+
+@derive(Copy, Eq, Show)
+priv enum Bug { None, ResumeWithoutClaim, RestartKeepsRun, ForgetsEpoch, RunsWhenReady }
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct World {
+    priv owner: Owner
+    priv a: Hold
+    priv b: Hold
+    priv a_run: u64
+    priv b_run: u64
+    priv offers: u64
+    priv claims: u64
+    priv grants: u64
+    priv refusals: u64
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum Act {
+    Create { node: u8 }
+    Pause { node: u8 }
+    Offer { node: u8 }
+    Deliver { node: u8, from: u64 }
+    Claim { node: u8 }
+    Decide { run: u64, from: u64 }
+    Grant { node: u8, from: u64 }
+    Refuse { node: u8, from: u64 }
+    Restart { node: u8 }
+    Resume { node: u8 }
+}
+
+@derive(Copy)
+priv struct MoveModel { priv bug: Bug }
+
+priv fn World.hold(w: World, node: u8) -> Hold { if node == 0 { w.a } else { w.b } }
+priv fn World.run_of(w: World, node: u8) -> u64 { if node == 0 { w.a_run } else { w.b_run } }
+priv fn World.set(mut w: World, node: u8, h: Hold) { if node == 0 { w.a = h } else { w.b = h } }
+priv fn claim_bit(run: u64, from: u64) -> u64 { 1u64 << (run * 8 + from) }
+priv fn run_bits(run: u64) -> u64 { 255u64 << (run * 8) }
+priv fn paused_at(h: Hold) -> Option<u64> { if h is .Paused { epoch } { .Some(epoch) } else { .None } }
+priv fn running(h: Hold) -> bool { h is .Running { .. } }
+
+impl verify.Named<Act> for MoveModel {
+    fn action_name(_m: Self, a: Act) -> str { std.text.show(a) }
+}
+
+impl verify.Model<World, Act> for MoveModel {
+    fn init(_m: Self, mut out: Vec<World>) {
+        out.push(World {
+            owner: UNOWNED, a: .Gone { epoch: 0 }, b: .Gone { epoch: 0 },
+            a_run: 1, b_run: 2, offers: 0, claims: 0, grants: 0, refusals: 0,
+        })
+    }
+
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        let all: Vec<Act> = []
+        for node in 0..2u8 {
+            all.push(.Create { node })
+            all.push(.Pause { node })
+            all.push(.Offer { node })
+            all.push(.Claim { node })
+            all.push(.Restart { node })
+            all.push(.Resume { node })
+            for from in 0..LAST_EPOCH {
+                all.push(.Deliver { node, from })
+                all.push(.Grant { node, from })
+                all.push(.Refuse { node, from })
+            }
+        }
+        for run in 1..5u64 { for from in 0..LAST_EPOCH { all.push(.Decide { run, from }) } }
+        for a in all { if verify.Model.step(m, s, a) is .Some(_) { out.push(a) } }
+    }
+
+    fn step(m: Self, s: World, a: Act) -> Option<World> {
+        let n = s
+        match a {
+            .Create { node } => {
+                let h = s.hold(node)
+                if !h.create() { return .None }
+                n.set(node, h)
+            }
+            .Pause { node } => {
+                let h = s.hold(node)
+                if !h.pause() { return .None }
+                n.set(node, h)
+            }
+            .Offer { node } => {
+                if paused_at(s.hold(node)) is .Some(epoch) { n.offers |= 1u64 << epoch } else { return .None }
+            }
+            .Deliver { node, from } => {
+                let h = s.hold(node)
+                if (s.offers & (1u64 << from)) == 0 || !h.offer(from) { return .None }
+                n.set(node, h)
+            }
+            .Claim { node } => {
+                if s.hold(node).claimable() is .Some(from) && from < LAST_EPOCH {
+                    n.claims |= claim_bit(s.run_of(node), from)
+                } else { return .None }
+            }
+            .Decide { run, from } => {
+                if (s.claims & claim_bit(run, from)) == 0 { return .None }
+                if n.owner.claim(run, from) { n.grants |= claim_bit(run, from) }
+                else { n.refusals |= claim_bit(run, from) }
+            }
+            .Grant { node, from } => {
+                let h = s.hold(node)
+                if (s.grants & claim_bit(s.run_of(node), from)) == 0 || !h.granted(from) { return .None }
+                n.set(node, h)
+            }
+            .Refuse { node, from } => {
+                let h = s.hold(node)
+                if (s.refusals & claim_bit(s.run_of(node), from)) == 0 || !h.refused(from) { return .None }
+                if m.bug == .ForgetsEpoch { h = .Gone { epoch: 0 } }
+                n.set(node, h)
+            }
+            .Restart { node } => {
+                let run = s.run_of(node)
+                if run >= 3 || (m.bug == .RestartKeepsRun && s.hold(node) == .Gone { epoch: 0 }) { return .None }
+                let next = if m.bug == .RestartKeepsRun { run } else { run + 2 }
+                if node == 0 { n.a_run = next } else { n.b_run = next }
+                n.set(node, .Gone { epoch: 0 })
+            }
+            .Resume { node } => {
+                let from = match s.hold(node) {
+                    .Paused { epoch } => if m.bug == .ResumeWithoutClaim { epoch } else { return .None }
+                    .Ready { epoch } => if m.bug == .RunsWhenReady && epoch > 0 { epoch } else { return .None }
+                    _ => return .None
+                }
+                n.set(node, .Running { epoch: from })
+            }
+        }
+        // Replies to a run that has ended can never be read again.
+        let live = run_bits(n.a_run) | run_bits(n.b_run)
+        n.grants &= live
+        n.refusals &= live
+        if n == s { .None } else { .Some(n) }
+    }
+
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        if running(s.a) && running(s.b) {
+            broken.push(verify.FailureId.invariant("machine", verify.FailureKind.Custom("runs-twice")))
+        }
+        for node in 0..2u8 {
+            if s.hold(node) is .Running { epoch } && s.owner != (Owner { run: s.run_of(node), epoch }) {
+                broken.push(verify.FailureId.invariant("machine", verify.FailureKind.Custom("runs-without-owning")))
+            }
+        }
+    }
+}
+
+priv fn explore(bug: Bug) -> verify.Explored<World, Act, verify.Exact<MoveModel, World>> {
+    verify.spec<MoveModel, World, Act>(MoveModel { bug })
+        .try_explore(.{ name: "move", deadlock: false, max_states: .Some(20000000) })
+}
+
+test "a machine never runs on two nodes, whatever happens to messages and nodes" {
+    let explored = explore(.None)
+    explored.verdict.assert_proved()
+    let there = false
+    let back = false
+    for i in 0..explored.space.states_len() {
+        if explored.space.get_cloned(i) is .Some(w) {
+            there = there || w.b is .Running { epoch: 2 }
+            back = back || (w.a is .Running { epoch: 3 } && w.a_run == 1 && w.grants == (claim_bit(1, 0) | claim_bit(2, 1) | claim_bit(1, 2)))
+        }
+    }
+    assert there && back
+    if explored.verdict is .Proved { stats: .Graph { states, edges, .. } } { let _ = dbg("$states states, $edges edges") }
+}
+
+test "the model catches each way of breaking the handover" {
+    for bug in [Bug.ResumeWithoutClaim, Bug.RestartKeepsRun, Bug.ForgetsEpoch, Bug.RunsWhenReady] {
+        assert explore(bug).verdict is .Violated { .. }
+    }
+}
