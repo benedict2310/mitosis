@@ -6,14 +6,17 @@ pub service Cluster {
     fn now() -> u64;
     /// With `replace`, the machine's owner must have gone silent.
     fn claim(name: str, run: u64, from: u64, replace: bool) -> bool fails { WireError };
-    /// Asks for a new lease. Answers with machines that need a new owner.
-    fn renew(run: u64) -> Vec<Orphan> fails { WireError };
+    /// Asks for a new lease.
+    fn renew(run: u64) -> Renewal fails { WireError };
     /// Stores a copy of a machine to restart it from.
     fn save(name: str, run: u64, epoch: u64, copy: [u8]) fails { WireError };
     fn fetch(name: str) -> Vec<u8> fails { WireError };
     /// Hands a frozen machine to another node. A failure does not mean the node did not get it.
     fn offer(to: str, offer: [u8]) fails { WireError };
 }
+
+/// The machines that need a new owner, and the addresses of all live nodes.
+pub struct Renewal { pub orphans: Vec<Orphan>, pub nodes: Vec<str> }
 
 priv const MAX_INPUT: u64 = 4096
 priv const MAX_OUTPUT: u64 = 65536
@@ -79,11 +82,12 @@ pub struct Node {
     priv run: u64
     priv build: [u8; 32]
     priv lease: Lease
+    priv nodes: Vec<str>
     residents: Vec<Resident>
 }
 
 /// `run` must differ for every start of every node.
-pub fn Node.new(run: u64, build: [u8; 32]) -> Node { Node { run, build, lease: Lease { end: 0 }, residents: [] } }
+pub fn Node.new(run: u64, build: [u8; 32]) -> Node { Node { run, build, lease: Lease { end: 0 }, nodes: [], residents: [] } }
 
 fn refuse(why: str) -> WireError { .Refused { why: why.clone() } }
 
@@ -106,12 +110,13 @@ priv fn Node.slot(mut n: Node, name: str) -> u64 fails { WireError } {
 /// over, so every machine has to be claimed again before it runs.
 pub fn Node.renew(mut n: Node) -> Vec<Orphan> needs { Cluster } fails { WireError } {
     let sent = Cluster.now()
-    let orphans = Cluster.renew(n.run)?
+    let renewal = Cluster.renew(n.run)?
     if !n.lease.valid(Cluster.now()) {
         for i in 0..n.residents.len() { let _ = n.residents[i].hold.pause() }
     }
     n.lease.renew(sent)
-    orphans
+    n.nodes = renewal.nodes.clone()
+    renewal.orphans.clone()
 }
 
 /// Asks the directory about a frozen copy, then runs it or deletes it. If the directory cannot
@@ -215,6 +220,8 @@ pub enum Moved { Away { bytes: u64 }, Stayed { why: str } }
 /// Freezes the machine, offers it, then asks the directory who owns it now. The other node's own
 /// answer only explains a refusal; it never decides the outcome.
 pub fn Node.move_to(mut n: Node, name: str, to: str) -> Moved needs { Guest, Cluster } fails { WireError } {
+    // The machine's whole memory goes to this address, so users may not choose just any.
+    if !n.nodes.any({ at: str => at == to }) { fail refuse("$to is not a live node") }
     let i = n.running(name)?
     let _ = n.residents[i].hold.pause()
     let from = n.residents[i].hold.claimable() ?? fail refuse("the machine is not on this node")

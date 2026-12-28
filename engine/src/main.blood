@@ -26,6 +26,7 @@ priv enum Cli {
     Node {
         @cli.Command(value_name: "ADDR", help: "address to listen on") listen: str,
         @cli.Command(value_name: "ADDR", help: "address of the directory") directory: str,
+        @cli.Command(value_name: "ADDR", help: "address other nodes use for this one, if not the one it listens on") advertise: Option<str>,
         @cli.Command(value_name: "FILE", help: "secret shared by the directory and all nodes") node_token_file: Option<str>,
         @cli.Command(value_name: "FILE", help: "secret that lets users command nodes") user_token_file: Option<str>,
     },
@@ -205,7 +206,7 @@ priv fn run(move args: Cli) -> u8
             d.serve(fd, keys)?
             0
         }
-        .Node { listen: at, directory, node_token_file, user_token_file } => {
+        .Node { listen: at, directory, advertise, node_token_file, user_token_file } => {
             let open = node_token_file is .None || user_token_file is .None
             let keys = Keys { peer: read_key(.Peer, node_token_file)?, user: .Some(read_key(.User, user_token_file)?) }
             if !open && keys.user == .Some(read_key(.User, node_token_file)?) { fail refuse("nodes and users need different tokens") }
@@ -215,7 +216,7 @@ priv fn run(move args: Cli) -> u8
             let fd = listen(at, open)?
             defer { std.sys.Net.close_quiet(move fd) }
             say("node listening on $at, build ${std.enc.hex_32(build)}")
-            provide { Tcp(keys.peer, directory) } { n.serve(fd, keys)? }
+            provide { Tcp(keys.peer, directory, advertise ?? at) } { n.serve(fd, keys)? }
             0
         }
         .Start { node, kernel, app, name, token_file } => {

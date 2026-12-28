@@ -108,7 +108,8 @@ pub fn call(key: [u8; 32], to: str, kind: u8, body: [u8], timeout: u64) -> Vec<u
     fail refuse(std.text.from_utf8_lossy(content[..]))
 }
 
-pub layer Tcp(key: [u8; 32], directory: str): Cluster needs { Uptime, std.os.Libc, std.sys.Clock, std.sys.Net } {
+/// `at` is where other nodes reach this one.
+pub layer Tcp(key: [u8; 32], directory: str, at: str): Cluster needs { Uptime, std.os.Libc, std.sys.Clock, std.sys.Net } {
     fn now() -> u64 { Uptime.now() }
     fn claim(name: str, run: u64, from: u64, replace: bool) -> bool fails { WireError } {
         let body: Vec<u8> = []
@@ -120,17 +121,20 @@ pub layer Tcp(key: [u8; 32], directory: str): Cluster needs { Uptime, std.os.Lib
         if answer.len() != 1 || answer[0] > 1 { fail .Malformed }
         answer[0] == 1
     }
-    fn renew(run: u64) -> Vec<Orphan> fails { WireError } {
+    fn renew(run: u64) -> Renewal fails { WireError } {
         let body: Vec<u8> = []
         put_u64(mut body, run)
+        put_blob(mut body, at)
         let f = Fields.new(call(key, directory, RENEW, body[..], CLAIM_TIMEOUT)?)
         let orphans: Vec<Orphan> = []
         for _ in 0..f.u32()? {
             let name = f.text()?
             orphans.push(Orphan { name, from: f.u64()? })
         }
+        let nodes: Vec<str> = []
+        for _ in 0..f.u32()? { nodes.push(f.text()?) }
         f.end()?
-        orphans
+        Renewal { orphans, nodes }
     }
     fn save(name: str, run: u64, epoch: u64, copy: [u8]) fails { WireError } {
         let body: Vec<u8> = []
@@ -176,10 +180,14 @@ priv fn Directory.handle(mut d: Directory, move f: Fields) -> Vec<u8>
     let out: Vec<u8> = []
     if kind == RENEW {
         let run = f.u64()?
+        let at = f.text()?
         f.end()?
-        let orphans = d.renew(run, Uptime.now())
+        let orphans = d.renew(run, at, Uptime.now())
         put_u32(mut out, orphans.len().to_u32())
         for o in orphans { put_blob(mut out, o.name); put_u64(mut out, o.from) }
+        let nodes = d.addresses()
+        put_u32(mut out, nodes.len().to_u32())
+        for at in nodes { put_blob(mut out, at) }
         return out
     }
     let name = f.text()?

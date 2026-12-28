@@ -10,6 +10,8 @@ pub struct Directory {
     priv saved: std.Map<str, bool>
     /// When each run's lease ends. Not on disk: see `started`.
     priv leases: std.Map<u64, u64>
+    /// The address of each run with a lease.
+    priv nodes: std.Map<u64, str>
     /// Every lease given out before a restart has ended once `LEASE` has passed since this.
     priv started: u64
     priv turn: u64
@@ -52,7 +54,7 @@ pub fn Directory.open(path: str, now: u64) -> Directory needs { std.sys.Fs } fai
         }
         f.end()?
     }
-    Directory { owners, path: path.clone(), saved, leases: std.Map.new(), started: now, turn: 0 }
+    Directory { owners, path: path.clone(), saved, leases: std.Map.new(), nodes: std.Map.new(), started: now, turn: 0 }
 }
 
 /// Whether `run` may still be running machines.
@@ -61,11 +63,19 @@ priv fn Directory.leased(d: Directory, run: u64, now: u64) -> bool {
 }
 
 /// Starts a new lease, and answers with the caller's share of the machines that need a new owner.
-pub fn Directory.renew(mut d: Directory, run: u64, now: u64) -> Vec<Orphan> {
+pub fn Directory.renew(mut d: Directory, run: u64, at: str, now: u64) -> Vec<Orphan> {
     d.leases.insert(run, now + LEASE)
+    d.nodes.insert(run, at.clone())
     let live: std.Map<u64, u64> = std.Map.new()
-    for (k, end) in d.leases.entries() { if now < end { live.insert(k, end) } }
+    let nodes: std.Map<u64, str> = std.Map.new()
+    for (k, end) in d.leases.entries() {
+        if now >= end { continue }
+        live.insert(k, end)
+        let address = d.nodes.get(k) ?? continue
+        nodes.insert(k, address.clone())
+    }
     d.leases = live
+    d.nodes = nodes
     let all: Vec<Orphan> = []
     for (name, owner) in d.owners.entries() {
         if d.saved.contains(name) && !d.leased(owner.run, now) { all.push(Orphan { name: name.clone(), from: owner.epoch }) }
@@ -80,6 +90,13 @@ pub fn Directory.renew(mut d: Directory, run: u64, now: u64) -> Vec<Orphan> {
     }
     d.turn = (d.turn + share.len()) % all.len()
     share
+}
+
+/// The addresses of all nodes with a lease.
+pub fn Directory.addresses(d: Directory) -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, address) in d.nodes.entries() { out.push(address.clone()) }
+    out
 }
 
 /// Keeps `copy` for when the owner goes silent. Only the present owner may replace it.
