@@ -86,10 +86,17 @@ priv fn Node.image(n: Node, id: [u8; 32]) -> Option<u64> {
     .None
 }
 
-/// Keeps a frozen machine for later forks. The oldest one makes room.
+/// Marks a frozen machine as just used. False when it is not kept here.
+priv fn Node.touch(mut n: Node, id: [u8; 32]) -> bool {
+    let i = n.image(id) ?? return false
+    if n.images.try_remove(i) is .Some(image) { n.images.push(image) }
+    true
+}
+
+/// Keeps a frozen machine for later forks. The one unused for longest makes room.
 priv fn Node.keep(mut n: Node, move bytes: Vec<u8>) -> [u8; 32] needs { Guest } fails { WireError } {
     let id = std.hash.blake3(bytes[..])
-    if n.image(id) is .Some(_) { return id }
+    if n.touch(id) { return id }
     let m = try { Machine.load(bytes[..], n.build)? } catch {
         CheckpointError.OtherBuild => fail refuse("the nodes run different builds of mitosis")
         CheckpointError.NoMemory => fail refuse("the node is out of memory")
@@ -125,7 +132,7 @@ pub fn Node.image_bytes(n: Node, id: [u8; 32]) -> Vec<u8> fails { WireError } {
 
 /// Gets the frozen machine from the node that has it, unless it is here already.
 pub fn Node.fetch_image(mut n: Node, s: Share) needs { Guest, Cluster } fails { WireError } {
-    if n.image(s.image) is .Some(_) { return }
+    if n.touch(s.image) { return }
     if !n.knows(s.source)? { fail refuse("${s.source} is not a live node") }
     let bytes = Cluster.image(s.source, s.image)?
     if std.hash.blake3(bytes[..]) != s.image { fail .Malformed }
@@ -140,7 +147,8 @@ priv fn Node.lend(n: Node, id: [u8; 32]) -> Checkpoint fails { WireError } {
 priv fn give_back(move c: Checkpoint) { match c { Checkpoint { .. } => {} } }
 
 /// Runs the next few futures of a share, as many as take about a second if every one hangs.
-pub fn Node.run_some(n: Node, s: Share, done: u32) -> Vec<Outcome> needs { Guest, std.tasks.Tasks } fails { WireError } {
+pub fn Node.run_some(mut n: Node, s: Share, done: u32) -> Vec<Outcome> needs { Guest, std.tasks.Tasks } fails { WireError } {
+    let _ = n.touch(s.image)
     let c = n.lend(s.image)?
     let count = std.num.min(s.swarm.count - done, 2 * std.tasks.Tasks.width().to_u32())
     let part = Swarm { start: s.swarm.start + done, count, spacing: s.swarm.spacing, keys: s.swarm.keys.clone(), pass: s.swarm.pass.clone() }

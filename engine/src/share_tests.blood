@@ -52,7 +52,7 @@ test "a share finds what a local swarm finds, and leaves the machine alone" {
 }
 
 test "a node keeps only a few frozen machines, and fetches only from live nodes" {
-    provide { Guest, std.sys.Host } {
+    provide { Guest, std.sys.Host, std.tasks.PoolTasks } {
         let net = network()
         defer { std.sync.Shared.release_mutex(move net) }
         provide { Direct(net) } {
@@ -65,6 +65,14 @@ test "a node keeps only a few frozen machines, and fetches only from live nodes"
                 let _ = a.freeze("shop")?
             }
             assert a.images.len() == 4
+            // One in use stays, however many come after it.
+            let used = a.freeze("shop")?
+            for _ in 0..5u8 {
+                a.type_text("shop", "x")?
+                while a.turn(SLICE) {}
+                let _ = a.freeze("shop")?
+                assert a.run_some(share_of(used, 0, 1, 1), 0)?.len() == 1
+            }
             let gone = try { let _ = a.image_bytes(first)?; false } catch { WireError.Refused { .. } => true, e => fail e }
             assert gone
             let s = share_of(first, 0, 1, 1)

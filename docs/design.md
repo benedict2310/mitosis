@@ -122,7 +122,7 @@ Limits:
 - If the command stops, its results are lost. Run it again: the same machine state and options give the same futures.
 - A node that hangs without closing its connections holds up its last share for up to 3 minutes.
 - Nodes that join after the swarm starts are not used.
-- A node keeps the last four frozen machines. Starting more swarms than that at once makes older ones fail.
+- A node keeps the four frozen machines it used last. Running swarms of more than four at once can make some fail.
 - The user's computer must be able to reach every node at the address other nodes use.
 
 ### Move a machine
