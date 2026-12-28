@@ -146,7 +146,8 @@ Limits:
 
 - If the directory is out of reach for about 18 seconds, every machine pauses until it returns.
 - Work since the last copy is lost, including output that users have already seen.
-- Leases rely on each computer's clock running at the right speed, within 10%, and counting time asleep. A node inside a virtual machine that is paused or restored from a snapshot cannot tell that time passed, so it must not run there with other nodes active.
+- Leases rely on each computer's clock running at the right speed, within 5%, and counting time asleep. A node inside a virtual machine that is paused or restored from a snapshot cannot tell that time passed, so it must not run there with other nodes active.
+- A node checks its lease before each guest turn, not during one. A node frozen inside a turn finishes those few milliseconds when it wakes, on a copy it has lost. It checks its lease again before anyone can see the result, so the turn has no effect.
 - A node sends copies one at a time and runs no guests meanwhile. Many busy machines on a slow link will slow each other down.
 
 ### Serve a request
