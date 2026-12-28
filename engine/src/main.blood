@@ -195,6 +195,8 @@ priv fn run(move args: Cli) -> u8
             run_swarm(SwarmArgs { kernel, app, before, after, pass, futures, start, spacing, hold, replay, times })?
         .Directory { listen: at, state, token_file } => {
             let key = read_key(token_file)?
+            let held = lock_state(state)?
+            defer { std.sys.close_quiet(move held) }
             let d = Directory.open(state)?
             let fd = listen(at, token_file is .None)?
             defer { std.sys.Net.close_quiet(move fd) }

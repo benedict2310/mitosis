@@ -199,3 +199,14 @@ test "a restarted directory remembers its grants" {
         std.sys.Fs.remove(path)?
     }
 }
+
+test "two directories cannot share a state file" {
+    provide { std.sys.Host } {
+        let path = "/tmp/mitosis-lock-${std.sys.Clock.now()}"
+        let held = lock_state(path)?
+        defer { std.sys.close_quiet(move held) }
+        let refused = try { std.sys.close_quiet(move lock_state(path)?); false } catch { WireError.Refused { .. } => true, e => fail e }
+        std.sys.Fs.remove("$path.lock")?
+        assert refused
+    }
+}

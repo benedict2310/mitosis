@@ -4,6 +4,20 @@ namespace mitosis
 /// directory never forgets a grant. Deleting the file breaks that promise.
 pub struct Directory { priv owners: std.Map<str, Owner>, priv path: str }
 
+/// Reserves the file at `path` for this process until the handle closes. Take it before `open`:
+/// two directories sharing a file would each erase what the other granted.
+pub fn lock_state(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, WireError } {
+    // Beside the file, because every save replaces the file itself.
+    let fd = std.sys.Fs.open("$path.lock", .ReadWriteCreate)?
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close(move fd)?
+            fail refuse("another directory may be using $path: $kind")
+        }
+    }
+    fd
+}
+
 pub fn Directory.open(path: str) -> Directory needs { std.sys.Fs } fails { std.sys.IoError, WireError } {
     let owners: std.Map<str, Owner> = std.Map.new()
     if std.sys.Fs.exists(path)? {
