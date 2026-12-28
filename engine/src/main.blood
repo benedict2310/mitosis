@@ -188,7 +188,7 @@ priv fn named(name: str) -> Vec<u8> {
 }
 
 priv fn run(move args: Cli) -> u8
-    needs { Guest, std.os.Libc, std.sys.Host, std.sys.Random, std.tasks.Tasks }
+    needs { Guest, Uptime, std.os.Libc, std.sys.Host, std.sys.Random, std.tasks.Tasks }
     fails { EngineError, WireError, std.sys.IoError, std.os.Errno }
 {
     match args {
@@ -198,7 +198,7 @@ priv fn run(move args: Cli) -> u8
             let keys = Keys { peer: read_key(.Peer, node_token_file)?, user: .None }
             let held = lock_state(state)?
             defer { std.sys.close_quiet(move held) }
-            let d = Directory.open(state)?
+            let d = Directory.open(state, Uptime.now())?
             let fd = listen(at, node_token_file is .None)?
             defer { std.sys.Net.close_quiet(move fd) }
             say("directory listening on $at")
@@ -240,7 +240,7 @@ priv fn run(move args: Cli) -> u8
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { Guest, std.os.Libc, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { Guest, Uptime, std.os.Libc, std.sys.Random.Live, std.tasks.PoolTasks } {
         let args: Cli = try { cli.try_parse_env_as<Cli>("mitosis", "")? } catch { u => return cli.report(u) }
         try { run(move args)? } catch {
             EngineError.NoMemory => complain("out of memory or file handles")

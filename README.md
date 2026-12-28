@@ -57,6 +57,22 @@ The secrets stop callers who do not have them, but traffic is not encrypted and 
 
 Keep the directory's `--state` file. Without it, the directory forgets who owns what.
 
+## Lose a node
+
+Each node sends a copy of its changed machines to the directory every 5 seconds. If a node goes silent for 20 seconds, the other nodes restart its machines from those copies. Work since the last copy is lost.
+
+A node that cannot reach the directory pauses its machines before those 20 seconds are up, so a machine never runs in two places. They go on when the directory answers again, unless another node has taken them over. Do not pause a node's virtual machine or restore it from a snapshot while other nodes are running: it cannot tell that time has passed.
+
+`scripts/check_node_failure.sh build/mitosis` kills one node and freezes another to show this.
+
+## Test
+
+```sh
+blood test --release --timeout=300
+```
+
+The model check explores millions of states, so it needs the release build and the longer limit.
+
 ## Layout
 
 | Path | Contents |

@@ -7,7 +7,10 @@ priv const ANSWER_TIMEOUT: u64 = 5 * SECOND
 /// Longer than a claim, so the target can finish claiming before the source gives up on it.
 priv const OFFER_TIMEOUT: u64 = 10 * SECOND
 pub const COMMAND_TIMEOUT: u64 = 20 * SECOND
-priv const RETRY: u64 = SECOND
+/// Copies are larger than other requests to the directory.
+priv const COPY_TIMEOUT: u64 = 5 * SECOND
+/// How often a node renews its lease. A lease outlasts the longest move followed by a renewal.
+priv const RENEW_EVERY: u64 = 2 * SECOND
 
 priv const CLAIM: u8 = 1
 priv const OFFER: u8 = 2
@@ -16,6 +19,9 @@ pub const TYPE: u8 = 4
 pub const CONSOLE: u8 = 5
 pub const MOVE: u8 = 6
 pub const STATUS: u8 = 7
+priv const RENEW: u8 = 8
+priv const SAVE: u8 = 9
+priv const FETCH: u8 = 10
 priv const REPLY: u8 = 100
 priv const REFUSAL: u8 = 101
 
@@ -102,15 +108,42 @@ pub fn call(key: [u8; 32], to: str, kind: u8, body: [u8], timeout: u64) -> Vec<u
     fail refuse(std.text.from_utf8_lossy(content[..]))
 }
 
-pub layer Tcp(key: [u8; 32], directory: str): Cluster needs { std.os.Libc, std.sys.Clock, std.sys.Net } {
-    fn claim(name: str, run: u64, from: u64) -> bool fails { WireError } {
+pub layer Tcp(key: [u8; 32], directory: str): Cluster needs { Uptime, std.os.Libc, std.sys.Clock, std.sys.Net } {
+    fn now() -> u64 { Uptime.now() }
+    fn claim(name: str, run: u64, from: u64, replace: bool) -> bool fails { WireError } {
         let body: Vec<u8> = []
         put_blob(mut body, name)
         put_u64(mut body, run)
         put_u64(mut body, from)
+        body.push(if replace { 1 } else { 0 })
         let answer = call(key, directory, CLAIM, body[..], CLAIM_TIMEOUT)?
         if answer.len() != 1 || answer[0] > 1 { fail .Malformed }
         answer[0] == 1
+    }
+    fn renew(run: u64) -> Vec<Orphan> fails { WireError } {
+        let body: Vec<u8> = []
+        put_u64(mut body, run)
+        let f = Fields.new(call(key, directory, RENEW, body[..], CLAIM_TIMEOUT)?)
+        let orphans: Vec<Orphan> = []
+        for _ in 0..f.u32()? {
+            let name = f.text()?
+            orphans.push(Orphan { name, from: f.u64()? })
+        }
+        f.end()?
+        orphans
+    }
+    fn save(name: str, run: u64, epoch: u64, copy: [u8]) fails { WireError } {
+        let body: Vec<u8> = []
+        put_blob(mut body, name)
+        put_u64(mut body, run)
+        put_u64(mut body, epoch)
+        put_blob(mut body, copy)
+        let _ = call(key, directory, SAVE, body[..], COPY_TIMEOUT)?
+    }
+    fn fetch(name: str) -> Vec<u8> fails { WireError } {
+        let body: Vec<u8> = []
+        put_blob(mut body, name)
+        call(key, directory, FETCH, body[..], COPY_TIMEOUT)?
     }
     fn offer(to: str, offer: [u8]) fails { WireError } { let _ = call(key, to, OFFER, offer, OFFER_TIMEOUT)? }
 }
@@ -135,25 +168,49 @@ pub fn listen(at: str, open: bool) -> std.os.Fd needs { std.sys.Net } fails { Wi
     fd
 }
 
+/// Answers one request from a node.
+priv fn Directory.handle(mut d: Directory, move f: Fields) -> Vec<u8>
+    needs { Uptime, std.sys.Fs } fails { std.sys.IoError, WireError }
+{
+    let kind = f.u8()?
+    let out: Vec<u8> = []
+    if kind == RENEW {
+        let run = f.u64()?
+        f.end()?
+        let orphans = d.renew(run, Uptime.now())
+        put_u32(mut out, orphans.len().to_u32())
+        for o in orphans { put_blob(mut out, o.name); put_u64(mut out, o.from) }
+        return out
+    }
+    let name = f.text()?
+    if kind == FETCH { f.end()?; return d.fetch(name)? }
+    let run = f.u64()?
+    let epoch = f.u64()?
+    if kind == CLAIM {
+        let replace = f.u8()?
+        f.end()?
+        out.push(if d.claim(name, run, epoch, replace == 1, Uptime.now())? { 1 } else { 0 })
+        return out
+    }
+    if kind != SAVE { fail .Malformed }
+    let copy = f.blob()?
+    f.end()?
+    d.save(name, run, epoch, copy[..])?
+    out
+}
+
 pub fn Directory.serve(mut d: Directory, listener: std.os.Fd, keys: Keys)
-    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError }
+    needs { Uptime, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError }
 {
     let callers = Callers.new(listener)?
     defer { callers.close() }
     while true {
         let request = callers.next(listener, keys, std.sys.Clock.now() + SECOND)? ?? continue
         match request { Request { fd, role: _, fields: f } => {
-            try {
-                if f.u8()? != CLAIM { fail WireError.Malformed }
-                let name = f.text()?
-                let run = f.u64()?
-                let from = f.u64()?
-                f.end()?
-                let granted = d.claim(name, run, from)?
-                answer(fd, keys.peer, REPLY, [if granted { 1u8 } else { 0u8 }])
-            } catch {
+            try { answer(fd, keys.peer, REPLY, d.handle(move f)?[..]) } catch {
+                WireError.Refused { why } => answer(fd, keys.peer, REFUSAL, why)
                 std.sys.IoError { kind, .. } => answer(fd, keys.peer, REFUSAL, "the directory could not save: $kind")
-                WireError.Malformed | WireError.Unauthenticated | WireError.Unreachable { .. } | WireError.Refused { .. } =>
+                WireError.Malformed | WireError.Unauthenticated | WireError.Unreachable { .. } =>
                     answer(fd, keys.peer, REFUSAL, "bad request")
             }
             std.sys.Net.close_quiet(move fd)
@@ -193,19 +250,43 @@ fn Node.handle(mut n: Node, role: Role, move f: Fields) -> Vec<u8>
     }
 }
 
+/// Renews the lease, then settles what depends on it. Leaves the rest for next time if it runs long.
+priv fn Node.keep_up(mut n: Node) needs { Guest, Cluster, std.sys.Stdio } fails { WireError } {
+    let due = Cluster.now() + RENEW_EVERY
+    let orphans = n.renew()?
+    n.settle_all()?
+    for o in orphans {
+        if Cluster.now() >= due { return }
+        let name = o.name
+        try { n.adopt(o.clone())?; note("restarted $name from its last saved copy") } catch {
+            WireError.Refused { why } => note("could not restart $name: $why")
+            e => fail e
+        }
+    }
+}
+
 pub fn Node.serve(mut n: Node, listener: std.os.Fd, keys: Keys)
     needs { Guest, Cluster, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError }
 {
     let callers = Callers.new(listener)?
     defer { callers.close() }
-    let retry = 0u64
+    let renew_at = 0u64
+    let save_at = 0u64
     while true {
         let busy = n.turn(SLICE)
-        if std.sys.Clock.now() >= retry {
-            try { n.settle_all()? } catch { e => note("machines stay paused: ${e.text()}") }
-            retry = std.sys.Clock.now() + RETRY
+        if std.sys.Clock.now() >= renew_at {
+            renew_at = std.sys.Clock.now() + RENEW_EVERY
+            try { n.keep_up()? } catch { e => note("could not renew: ${e.text()}") }
         }
-        let request = callers.next(listener, keys, if busy { 0 } else { retry })? ?? continue
+        let saved = false
+        if std.sys.Clock.now() >= save_at {
+            try { saved = n.save_next()? } catch { e => {
+                note("could not save a machine: ${e.text()}")
+                save_at = std.sys.Clock.now() + RENEW_EVERY
+            } }
+            if !saved { save_at = std.num.max(save_at, std.sys.Clock.now() + SECOND / 10) }
+        }
+        let request = callers.next(listener, keys, if busy || saved { 0 } else { std.num.min(renew_at, save_at) })? ?? continue
         match request { Request { fd, role, fields } => {
             let key = if role == .User { keys.user ?? keys.peer } else { keys.peer }
             try { answer(fd, key, REPLY, n.handle(role, move fields)?[..]) } catch {

@@ -2,7 +2,23 @@ namespace mitosis
 
 /// Who owns each machine. The file is on disk before any claim is answered, so a restarted
 /// directory never forgets a grant. Deleting the file breaks that promise.
-pub struct Directory { priv owners: std.Map<str, Owner>, priv path: str }
+/// The newest saved copy of each machine is a file beside it.
+pub struct Directory {
+    priv owners: std.Map<str, Owner>
+    priv path: str
+    /// Machines with a saved copy.
+    priv saved: std.Map<str, bool>
+    /// When each run's lease ends. Not on disk: see `started`.
+    priv leases: std.Map<u64, u64>
+    /// Every lease given out before a restart has ended once `LEASE` has passed since this.
+    priv started: u64
+    priv turn: u64
+}
+
+/// A machine whose owner went silent, and the epoch to replace it at.
+pub struct Orphan { pub name: str, pub from: u64 }
+
+fn copy_path(path: str, name: str) -> str { "$path.${std.enc.hex_32(std.hash.blake3(name))}" }
 
 /// Reserves the file at `path` for this process until the handle closes. Take it before `open`:
 /// two directories sharing a file would each erase what the other granted.
@@ -18,8 +34,9 @@ pub fn lock_state(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.I
     fd
 }
 
-pub fn Directory.open(path: str) -> Directory needs { std.sys.Fs } fails { std.sys.IoError, WireError } {
+pub fn Directory.open(path: str, now: u64) -> Directory needs { std.sys.Fs } fails { std.sys.IoError, WireError } {
     let owners: std.Map<str, Owner> = std.Map.new()
+    let saved: std.Map<str, bool> = std.Map.new()
     if std.sys.Fs.exists(path)? {
         // Every save is flushed before it is renamed into place, but a crash can come before the
         // rename is. Repeated claims are granted from memory, so finish that first.
@@ -30,20 +47,65 @@ pub fn Directory.open(path: str) -> Directory needs { std.sys.Fs } fails { std.s
             let name = f.text()?
             let run = f.u64()?
             let epoch = f.u64()?
+            if std.sys.Fs.exists(copy_path(path, name))? { saved.insert(name.clone(), true) }
             owners.insert(name, Owner { run, epoch })
         }
         f.end()?
     }
-    Directory { owners, path: path.clone() }
+    Directory { owners, path: path.clone(), saved, leases: std.Map.new(), started: now, turn: 0 }
 }
 
-/// Grants the claim only once the new owner is on disk.
-pub fn Directory.claim(mut d: Directory, name: str, run: u64, from: u64) -> bool
+/// Whether `run` may still be running machines.
+priv fn Directory.leased(d: Directory, run: u64, now: u64) -> bool {
+    now < d.started + LEASE || now < (d.leases.get(run) ?? 0)
+}
+
+/// Starts a new lease, and answers with the caller's share of the machines that need a new owner.
+pub fn Directory.renew(mut d: Directory, run: u64, now: u64) -> Vec<Orphan> {
+    d.leases.insert(run, now + LEASE)
+    let live: std.Map<u64, u64> = std.Map.new()
+    for (k, end) in d.leases.entries() { if now < end { live.insert(k, end) } }
+    d.leases = live
+    let all: Vec<Orphan> = []
+    for (name, owner) in d.owners.entries() {
+        if d.saved.contains(name) && !d.leased(owner.run, now) { all.push(Orphan { name: name.clone(), from: owner.epoch }) }
+    }
+    if all.len() == 0 { return all }
+    // Start somewhere else each time, so a machine nobody can load does not hold up the rest.
+    let nodes = d.leases.len()
+    let share: Vec<Orphan> = []
+    for i in 0..(all.len() + nodes - 1) / nodes {
+        let o = all[(d.turn + i) % all.len()]
+        share.push(Orphan { name: o.name.clone(), from: o.from })
+    }
+    d.turn = (d.turn + share.len()) % all.len()
+    share
+}
+
+/// Keeps `copy` for when the owner goes silent. Only the present owner may replace it.
+pub fn Directory.save(mut d: Directory, name: str, run: u64, epoch: u64, copy: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError, WireError }
+{
+    if (d.owners.get(name) ?? UNOWNED) != (Owner { run, epoch }) { fail refuse("another node owns the machine now") }
+    std.sys.Fs.write_durable(copy_path(d.path, name), copy, .Stable)?
+    d.saved.insert(name.clone(), true)
+}
+
+pub fn Directory.fetch(d: Directory, name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, WireError } {
+    if !d.saved.contains(name) { fail refuse("no saved copy") }
+    std.sys.Fs.read(copy_path(d.path, name))?
+}
+
+/// Grants the claim only once the new owner is on disk. With `replace`, the present owner must have
+/// gone silent. A grant also starts a new lease.
+pub fn Directory.claim(mut d: Directory, name: str, run: u64, from: u64, replace: bool, now: u64) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError }
 {
     let before = d.owners.get(name) ?? UNOWNED
     let owner = before
-    if !owner.claim(run, from) { return false }
+    let granted = if replace { owner.replace(run, from, d.leased(before.run, now)) } else { owner.claim(run, from) }
+    if !granted { return false }
+    d.leases.insert(run, now + LEASE)
     if owner == before { return true }
     let next = d.owners.clone()
     next.insert(name.clone(), owner)

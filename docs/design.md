@@ -117,21 +117,37 @@ If the source never learns the outcome, it stays paused and asks. It never guess
 
 **As built in step 2.** A small directory process does the control plane's part of this. The target makes the claim itself, by asking the directory to raise the ownership number from the one the checkpoint was frozen at. Afterwards the source claims from the same number. Only one of the two claims can succeed, so the source either runs the machine again or deletes its copy. If it cannot reach the directory, it stays paused and asks again every second.
 
-A model check covers one machine, two nodes, two moves, and one restart of each node, with messages lost, repeated and late. It visits about one million states. The nodes run the same rule code that is checked. The check assumes the directory never forgets a grant, so the directory writes each one to disk before answering.
+A model check covers one machine, two nodes, three changes of owner, and one node restart, with messages lost, repeated and late, leases ending at any moment, and the directory restarting at any moment. It visits about 4.2 million states. The nodes run the same rule code that is checked. The check assumes the directory never forgets a grant, so the directory writes each one to disk before answering.
 
 **Tested between two computers.** Five machines moved from an Apple M3 Max to a cloud x86-64 VM, each halfway through a typed command. The Mac's node was then killed, and all five finished on the VM with the same output and guest clock as a machine that never moved. Each sent 305 KB and was stopped for at most 371-714 ms. The Mac ran the same x86-64 program under QEMU in a container, and traffic went through an SSH tunnel over the internet. Moving from the VM to the Mac was not tested, because the tunnel allowed connections in one direction only.
 
 Current limits:
 
 - Connecting callers never hold a node up, but it handles whole requests one at a time. While it waits for another node, up to 10 seconds if the answer is lost, its other machines wait too.
-- If the target restarts after claiming and before running the machine, the machine is lost.
-- There are no leases yet. A machine on a dead node cannot be restarted elsewhere until step 3 adds them.
+- If the target restarts after claiming and before running the machine, the machine goes back to its last saved copy.
 
 ### Lose a node
 
 Each node holds a lease that it renews with heartbeats. A node that cannot renew must pause its long-lived machines before the lease ends. The control plane waits for the lease plus a safety margin before starting a machine elsewhere. A network split can therefore cause a pause, but not two running owners.
 
 In v1 the machine restarts from its last checkpoint, so work since then is lost. The demo avoids this by moving the machine before pulling the plug. A later version can store each input before delivering it, then replay to the exact point of failure.
+
+**As built in step 3.** The directory does this too.
+
+- **Lease:** 20 seconds, renewed every 2. A node stops its machines 2 seconds early. It counts from when it asked, and the directory from when it was asked, so the node always stops first.
+- **After a lapse:** a node must claim each machine again before running it. If nobody took it over, it goes on with nothing lost.
+- **Copies:** a node sends each machine that changed to the directory every 5 seconds, and straight after gaining it. Only the present owner can replace a copy.
+- **Restart:** the directory hands each node that renews a share of the machines whose owner went silent. The node loads the copy, then claims the machine. The claim is refused if the old owner is back.
+- **Directory restart:** it does not store leases, so it waits 20 seconds before giving any machine away.
+
+Killing a node with 50 machines, on one computer, had all 50 running on the two other nodes after 20 seconds, 25 on each.
+
+Limits:
+
+- If the directory is out of reach for about 18 seconds, every machine pauses until it returns.
+- Work since the last copy is lost, including output that users have already seen.
+- Leases rely on each computer's clock running at the right speed, within 10%, and counting time asleep. A node inside a virtual machine that is paused or restored from a snapshot cannot tell that time passed, so it must not run there with other nodes active.
+- A node sends copies one at a time and runs no guests meanwhile. Many busy machines on a slow link will slow each other down.
 
 ### Serve a request
 

@@ -37,3 +37,4 @@ jobs:
       - run: ./build/mitosis --kernel guest/kernel.elf --app guest/rare_window_fixed.elf
       - run: ./build/mitosis --kernel guest/kernel.elf --app guest/rare_window.elf --replay 9828
       - run: ./scripts/check_move.sh ./build/mitosis
+      - run: ./scripts/check_node_failure.sh ./build/mitosis
