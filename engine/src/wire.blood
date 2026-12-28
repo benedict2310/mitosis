@@ -33,6 +33,9 @@ pub fn Fields.u8(mut f: Fields) -> u8 fails { WireError } {
     f.bytes[at]
 }
 
+/// The next byte, without reading it.
+pub fn Fields.peek(f: Fields) -> Option<u8> { if f.at < f.bytes.len() { .Some(f.bytes[f.at]) } else { .None } }
+
 /// Everything not read yet.
 pub fn Fields.rest(f: Fields) -> Vec<u8> { f.bytes[f.at..f.bytes.len()].to_vec() }
 

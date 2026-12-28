@@ -106,6 +106,25 @@ v1 supports two variations: **arrival time** and **a list of different inputs**.
 
 **Forks cannot reach the outside world.** Their output is captured. Only the original machine can answer real requests, otherwise one request would get 10,000 replies.
 
+**As built in step 3.** The `mitosis fork` command is the coordinator, so there is no separate control plane process yet.
+
+1. The node running the machine freezes a copy and names it by its hash. The machine goes on.
+2. The command splits the swarm into shares of 250 futures. It gives each live node one, and another when that is done, so faster nodes do more.
+3. A node without the frozen copy fetches it from the first node and checks its hash. Users never receive it.
+4. A node runs a few futures at a time between its other work, so its own machines go on and its lease is renewed.
+5. If a node fails, its share goes to another. A future gives the same result wherever it runs, so rerunning one is harmless.
+6. The first failure is replayed on every node that took part, and the final states are compared.
+
+With four nodes on one 8-core VM, 10,000 futures took 1.2 s and all four nodes replayed the planted crash identically. The nodes shared the same cores, so this shows that spreading works, not that it is faster. A node killed during a swarm of 100,000 lost nothing.
+
+Limits:
+
+- If the command stops, its results are lost. Run it again: the same machine state and options give the same futures.
+- A node that hangs without closing its connections holds up its last share for up to 3 minutes.
+- Nodes that join after the swarm starts are not used.
+- A node keeps the four frozen machines it used last. Running swarms of more than four at once can make some fail.
+- The user's computer must be able to reach every node at the address other nodes use.
+
 ### Move a machine
 
 1. The source pauses the machine and seals a checkpoint.
@@ -190,11 +209,11 @@ Kubernetes API compatibility, containers, Linux programs, persistent volumes, co
 |---|---|---|
 | 1. Fork engine | Pinned BloodOS, runner in Blood, checkpoints, input log, replay | 10,000 forks finish in under 2 s on one 8-core node, and 100 of 100 replays match |
 | 2. Two nodes | Node agent, page transfer, move, ownership rules, model check | A machine moves mid-command between two real machines, and the model check passes |
-| 3. Swarms | Control plane, scheduling, result groups, CLI | One command forks across four nodes and finds the planted bug |
+| 3. Swarms | Leases, recovery, scheduling, CLI | One command forks across four nodes and finds the planted bug |
 | 4. The wall | Tiles, console, rewind slider | The whole demo runs from the browser |
 | 5. Services | HTTP requests, replicas, draining and node loss | A node can be drained while its services keep answering |
 
-Step 2 is finished: a machine moved mid-command between two real computers, and the model check passes. Step 1 is finished on a virtual machine. It keeps guest memory in C, because Blood has no copy-on-write mapping.
+Step 3 is finished on one VM: one command forks a running machine across four nodes, finds the planted bug and replays it on each. Step 2 is finished: a machine moved mid-command between two real computers, and the model check passes. Step 1 is finished on a virtual machine. It keeps guest memory in C, because Blood has no copy-on-write mapping.
 
 ## Main risks
 

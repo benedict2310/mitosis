@@ -1,0 +1,99 @@
+namespace mitosis
+
+/// Long enough for a full share in which every future hangs.
+priv const SHARE_TIMEOUT: u64 = 180000000000
+priv const CONNECT_LIMIT: u64 = 5000000000
+
+/// A share that a node is working on.
+priv linear struct Flight { priv fd: std.os.Fd, priv at: str, priv start: u32, priv count: u32, priv end: u64 }
+
+/// Where a frozen machine is, and the nodes that can fork it.
+pub struct Origin { pub image: [u8; 32], pub source: str, pub nodes: Vec<str> }
+
+/// What a swarm did. `ran` counts futures by node.
+pub struct Spread { pub outcomes: Vec<Outcome>, pub ran: Vec<(str, u32)> }
+
+priv fn request(o: Origin, s: Swarm, start: u32, count: u32) -> Vec<u8> {
+    let share = Share { image: o.image, source: o.source.clone(), swarm: Swarm { start, count, spacing: s.spacing, keys: s.keys.clone(), pass: s.pass.clone() } }
+    let out: Vec<u8> = []
+    share.put(mut out)
+    out
+}
+
+/// Freezes a copy of the machine called `name` on `node`.
+pub fn freeze_on(key: [u8; 32], node: str, name: str) -> Origin
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+{
+    let body: Vec<u8> = []
+    put_blob(mut body, name)
+    let f = Fields.new(call(key, node, FORK, body[..], COMMAND_TIMEOUT)?)
+    let image = f.hash()?
+    let nodes: Vec<str> = []
+    while f.peek() is .Some(_) { nodes.push(f.text()?) }
+    // The node puts itself first, under the address that other nodes use.
+    if nodes.len() == 0 { fail .Malformed }
+    let source = nodes[0].clone()
+    Origin { image, source, nodes }
+}
+
+/// Runs a swarm on every node. Each takes a new share when it finishes one, so faster nodes do
+/// more. The share of a node that fails goes to another.
+pub fn spread(key: [u8; 32], o: Origin, s: Swarm) -> Spread
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { WireError }
+{
+    let todo: Vec<(u32, u32)> = []
+    let at = 0u32
+    while at < s.count {
+        let count = std.num.min(s.count - at, MAX_SHARE)
+        todo.push((s.start + at, count))
+        at += count
+    }
+    let free = o.nodes.clone()
+    let flights: Vec<Flight> = Vec.new()
+    defer { flights.drain_with({ move f: Flight => match f { Flight { fd, .. } => std.sys.Net.close_quiet(move fd) } }) }
+    let outcomes: Vec<Outcome> = []
+    let ran: Vec<(str, u32)> = []
+    for node in o.nodes { ran.push((node.clone(), 0)) }
+    while outcomes.len() < s.count.to_u64() {
+        while free.len() > 0 && todo.len() > 0 {
+            let node = free.pop() ?? break
+            let (start, count) = todo.pop() ?? break
+            let now = std.sys.Clock.now()
+            try {
+                let fd = send_request(key, node, SHARE, request(o, s, start, count)[..], now + CONNECT_LIMIT)?
+                flights.push(Flight { fd, at: node.clone(), start, count, end: now + SHARE_TIMEOUT })
+            } catch { e => { note("lost $node: ${e.text()}"); todo.push((start, count)) } }
+        }
+        if flights.len() == 0 { fail broken("no nodes are left") }
+        let i = 0u64
+        let landed = false
+        while i < flights.len() {
+            let late = std.sys.Clock.now() >= flights[i].end
+            if !late && !wait_ready(flights[i].fd, std.os.POLLIN, 0)? { i += 1; continue }
+            landed = true
+            if flights.try_remove(i) is .Some(flight) {
+                match flight { Flight { fd, at: node, start, count, end: _ } => {
+                    try {
+                        let f = Fields.new(read_answer(fd, key, std.sys.Clock.now() + CONNECT_LIMIT)?)
+                        for got in f.outcomes(start, count)? { outcomes.push(got) }
+                        for k in 0..ran.len() { if ran[k].0 == node { ran[k] = (node.clone(), ran[k].1 + count) } }
+                        free.push(node)
+                    } catch { e => { note("lost $node: ${e.text()}"); todo.push((start, count)) } }
+                    std.sys.Net.close_quiet(move fd)
+                } }
+            }
+        }
+        if !landed { std.sys.Clock.sleep(std.time.nanos(500000)) }
+    }
+    outcomes.sort_by(|a: Outcome, b: Outcome| -> std.Ordering { std.Ord.cmp(a.future, b.future) })
+    Spread { outcomes, ran }
+}
+
+/// Runs one future on `node` and answers with a digest of the whole machine, and its output.
+pub fn replay_on(key: [u8; 32], o: Origin, s: Swarm, node: str, future: u32) -> ([u8; 32], str)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+{
+    let f = Fields.new(call(key, node, REPLAY, request(o, s, future, 1)[..], COMMAND_TIMEOUT)?)
+    let digest = f.hash()?
+    (digest, std.text.from_utf8_lossy(f.rest()[..]))
+}

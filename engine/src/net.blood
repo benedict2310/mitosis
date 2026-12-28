@@ -22,6 +22,11 @@ pub const STATUS: u8 = 7
 priv const RENEW: u8 = 8
 priv const SAVE: u8 = 9
 priv const FETCH: u8 = 10
+pub const FORK: u8 = 11
+pub const SHARE: u8 = 12
+pub const REPLAY: u8 = 13
+const IMAGE: u8 = 14
+priv const MAX_JOBS: u64 = 16
 priv const REPLY: u8 = 100
 priv const REFUSAL: u8 = 101
 
@@ -92,14 +97,32 @@ pub fn call(key: [u8; 32], to: str, kind: u8, body: [u8], timeout: u64) -> Vec<u
     needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
 {
     let end = std.sys.Clock.now() + timeout
-    let addr = try { std.sys.SocketAddr.parse(to)? } catch { _ => fail refuse("addresses look like 10.0.0.1:7000") }
-    let limit = std.os.Timespec { sec: (std.num.min(timeout, CONNECT_TIMEOUT) / SECOND).to_i64(), nsec: 0 }
-    let fd = try { std.sys.Net.connect(addr, .Some(limit))? } catch { _ => fail broken("no connection to $to") }
+    let fd = send_request(key, to, kind, body, end)?
     defer { std.sys.Net.close_quiet(move fd) }
-    try { std.sys.Net.set_nonblocking(fd, true)? } catch { _ => fail broken("connection lost") }
+    read_answer(fd, key, end)?
+}
+
+/// Sends one request on a new connection, on which `read_answer` waits for the reply.
+fn send_request(key: [u8; 32], to: str, kind: u8, body: [u8], end: u64) -> std.os.Fd
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+{
+    let now = std.sys.Clock.now()
+    let wait = std.num.min(if end > now { end - now } else { 1 }, CONNECT_TIMEOUT)
+    let addr = try { std.sys.SocketAddr.parse(to)? } catch { _ => fail refuse("addresses look like 10.0.0.1:7000") }
+    let limit = std.os.Timespec { sec: (wait / SECOND).to_i64(), nsec: (wait % SECOND).to_i64() }
+    let fd = try { std.sys.Net.connect(addr, .Some(limit))? } catch { _ => fail broken("no connection to $to") }
     let out: Vec<u8> = [kind]
     out.push_bytes(body)
-    send_frame(fd, key, out[..], end)?
+    try {
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch { _ => fail broken("connection lost") }
+        send_frame(fd, key, out[..], end)?
+    } catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+    fd
+}
+
+fn read_answer(fd: std.os.Fd, key: [u8; 32], end: u64) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+{
     let f = recv_frame(fd, key, end)?
     let answer = f.u8()?
     let content = f.rest()
@@ -108,7 +131,9 @@ pub fn call(key: [u8; 32], to: str, kind: u8, body: [u8], timeout: u64) -> Vec<u
     fail refuse(std.text.from_utf8_lossy(content[..]))
 }
 
-pub layer Tcp(key: [u8; 32], directory: str): Cluster needs { Uptime, std.os.Libc, std.sys.Clock, std.sys.Net } {
+/// `at` is where other nodes reach this one.
+pub layer Tcp(key: [u8; 32], directory: str, at: str): Cluster needs { Uptime, std.os.Libc, std.sys.Clock, std.sys.Net } {
+    fn address() -> str { at.clone() }
     fn now() -> u64 { Uptime.now() }
     fn claim(name: str, run: u64, from: u64, replace: bool) -> bool fails { WireError } {
         let body: Vec<u8> = []
@@ -120,17 +145,20 @@ pub layer Tcp(key: [u8; 32], directory: str): Cluster needs { Uptime, std.os.Lib
         if answer.len() != 1 || answer[0] > 1 { fail .Malformed }
         answer[0] == 1
     }
-    fn renew(run: u64) -> Vec<Orphan> fails { WireError } {
+    fn renew(run: u64) -> Renewal fails { WireError } {
         let body: Vec<u8> = []
         put_u64(mut body, run)
+        put_blob(mut body, at)
         let f = Fields.new(call(key, directory, RENEW, body[..], CLAIM_TIMEOUT)?)
         let orphans: Vec<Orphan> = []
         for _ in 0..f.u32()? {
             let name = f.text()?
             orphans.push(Orphan { name, from: f.u64()? })
         }
+        let nodes: Vec<str> = []
+        for _ in 0..f.u32()? { nodes.push(f.text()?) }
         f.end()?
-        orphans
+        Renewal { orphans, nodes }
     }
     fn save(name: str, run: u64, epoch: u64, copy: [u8]) fails { WireError } {
         let body: Vec<u8> = []
@@ -145,6 +173,7 @@ pub layer Tcp(key: [u8; 32], directory: str): Cluster needs { Uptime, std.os.Lib
         put_blob(mut body, name)
         call(key, directory, FETCH, body[..], COPY_TIMEOUT)?
     }
+    fn image(from: str, id: [u8; 32]) -> Vec<u8> fails { WireError } { call(key, from, IMAGE, id, COPY_TIMEOUT)? }
     fn offer(to: str, offer: [u8]) fails { WireError } { let _ = call(key, to, OFFER, offer, OFFER_TIMEOUT)? }
 }
 
@@ -176,10 +205,14 @@ priv fn Directory.handle(mut d: Directory, move f: Fields) -> Vec<u8>
     let out: Vec<u8> = []
     if kind == RENEW {
         let run = f.u64()?
+        let at = f.text()?
         f.end()?
-        let orphans = d.renew(run, Uptime.now())
+        let orphans = d.renew(run, at, Uptime.now())
         put_u32(mut out, orphans.len().to_u32())
         for o in orphans { put_blob(mut out, o.name); put_u64(mut out, o.from) }
+        let nodes = d.addresses()
+        put_u32(mut out, nodes.len().to_u32())
+        for at in nodes { put_blob(mut out, at) }
         return out
     }
     let name = f.text()?
@@ -218,13 +251,24 @@ pub fn Directory.serve(mut d: Directory, listener: std.os.Fd, keys: Keys)
     }
 }
 
-/// Nodes may only offer machines. Everything else is for users.
+/// Nodes may only offer machines and fetch frozen ones. Everything else is for users.
 fn Node.handle(mut n: Node, role: Role, move f: Fields) -> Vec<u8>
     needs { Guest, Cluster, std.sys.Clock } fails { WireError }
 {
     let kind = f.u8()?
-    if (kind == OFFER) != (role == .Peer) { fail refuse("this token does not allow that") }
+    if (kind == OFFER || kind == IMAGE) != (role == .Peer) { fail refuse("this token does not allow that") }
     if kind == OFFER { n.accept(move f)?; return [] }
+    if kind == IMAGE {
+        let id = f.hash()?
+        f.end()?
+        return n.image_bytes(id)?
+    }
+    if kind == REPLAY {
+        let s = f.share()?
+        f.end()?
+        n.fetch_image(s)?
+        return n.replay(s)?
+    }
     if kind == STATUS { f.end()?; return std.bytes.of_str(n.status()) }
     let name = f.text()?
     if kind == START {
@@ -236,6 +280,15 @@ fn Node.handle(mut n: Node, role: Role, move f: Fields) -> Vec<u8>
         return try { if n.find(name) is .Some(i) { n.save(i, 1)? }; [] } catch {
             e => std.bytes.of_str("started, but not saved yet: ${e.text()}\n")
         }
+    }
+    if kind == FORK {
+        f.end()?
+        let out: Vec<u8> = []
+        out.push_bytes(n.freeze(name)?)
+        let here = Cluster.address()
+        put_blob(mut out, here)
+        for at in n.nodes { if at != here { put_blob(mut out, at) } }
+        return out
     }
     if kind == CONSOLE { f.end()?; return n.console(name)? }
     let text = f.blob()?
@@ -268,15 +321,52 @@ priv fn Node.keep_up(mut n: Node) needs { Guest, Cluster, std.sys.Stdio } fails 
     }
 }
 
+/// A share of a swarm in progress. `fd` gets the outcomes when all are done.
+priv linear struct Job { priv fd: std.os.Fd, priv share: Share, priv done: Vec<Outcome> }
+
+/// Runs a few futures of the oldest share, and answers once it is finished.
+priv fn Node.work(mut n: Node, mut jobs: Vec<Job>, key: [u8; 32])
+    needs { Guest, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks }
+{
+    if jobs.len() == 0 { return }
+    let failure: Option<str> = .None
+    try {
+        for o in n.run_some(jobs[0].share, jobs[0].done.len().to_u32())? { jobs[0].done.push(o) }
+        if jobs[0].done.len() < jobs[0].share.swarm.count.to_u64() { return }
+    } catch { e => failure = .Some(e.text()) }
+    if jobs.try_remove(0) is .Some(job) {
+        match job { Job { fd, share: _, done } => {
+            let out: Vec<u8> = []
+            put_outcomes(mut out, done)
+            if failure is .Some(why) { answer(fd, key, REFUSAL, why) } else { answer(fd, key, REPLY, out[..]) }
+            std.sys.Net.close_quiet(move fd)
+        } }
+    }
+}
+
+/// Reads a request for a share, and gets its frozen machine if this node does not have it.
+priv fn Node.take_share(mut n: Node, move f: Fields, waiting: u64) -> Share needs { Guest, Cluster } fails { WireError } {
+    let _ = f.u8()?
+    let s = f.share()?
+    f.end()?
+    if waiting >= MAX_JOBS { fail refuse("the node has too much to do") }
+    n.fetch_image(s)?
+    s
+}
+
 pub fn Node.serve(mut n: Node, listener: std.os.Fd, keys: Keys)
-    needs { Guest, Cluster, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError }
+    needs { Guest, Cluster, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError }
 {
     let callers = Callers.new(listener)?
     defer { callers.close() }
+    let jobs: Vec<Job> = Vec.new()
+    defer { jobs.drain_with({ move j: Job => match j { Job { fd, .. } => std.sys.Net.close_quiet(move fd) } }) }
+    let user = keys.user ?? keys.peer
     let renew_at = 0u64
     let save_at = 0u64
     while true {
         let busy = n.turn(SLICE)
+        n.work(mut jobs, user)
         if std.sys.Clock.now() >= renew_at {
             renew_at = std.sys.Clock.now() + RENEW_EVERY
             try { n.keep_up()? } catch { e => note("could not renew: ${e.text()}") }
@@ -289,9 +379,15 @@ pub fn Node.serve(mut n: Node, listener: std.os.Fd, keys: Keys)
             } }
             if !saved { save_at = std.num.max(save_at, std.sys.Clock.now() + SECOND / 10) }
         }
-        let request = callers.next(listener, keys, if busy || saved { 0 } else { std.num.min(renew_at, save_at) })? ?? continue
+        let request = callers.next(listener, keys, if busy || saved || jobs.len() > 0 { 0 } else { std.num.min(renew_at, save_at) })? ?? continue
         match request { Request { fd, role, fields } => {
-            let key = if role == .User { keys.user ?? keys.peer } else { keys.peer }
+            let key = if role == .User { user } else { keys.peer }
+            if role == .User && fields.peek() == .Some(SHARE) {
+                try { jobs.push(Job { share: n.take_share(move fields, jobs.len())?, fd, done: [] }) } catch {
+                    e => { answer(fd, key, REFUSAL, e.text()); std.sys.Net.close_quiet(move fd) }
+                }
+                continue
+            }
             try { answer(fd, key, REPLY, n.handle(role, move fields)?[..]) } catch {
                 WireError.Refused { why } => answer(fd, key, REFUSAL, why)
                 WireError.Unreachable { why } => answer(fd, key, REFUSAL, "machine paused until its owner is known: $why")

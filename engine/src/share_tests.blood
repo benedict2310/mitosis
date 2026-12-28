@@ -1,0 +1,85 @@
+namespace mitosis
+
+fn Node.drop_images(mut n: Node) needs { Guest } {
+    for i in n.images { Guest.close(i.fd) }
+    n.images = []
+}
+
+priv fn share_of(image: [u8; 32], start: u32, count: u32, spacing: u64) -> Share {
+    Share { image, source: "b", swarm: Swarm { start, count, spacing, keys: "p\r", pass: " ok\n" } }
+}
+
+priv fn accepted(s: Share) -> bool fails { WireError } {
+    let out: Vec<u8> = []
+    s.put(mut out)
+    let f = Fields.new(out)
+    try { let _ = f.share()?; f.end()?; true } catch { WireError.Refused { .. } => false, e => fail e }
+}
+
+test "a node refuses shares that would overflow or run for long" {
+    let id: [u8; 32] = [7; 32]
+    assert accepted(share_of(id, 1 << 31, MAX_SHARE, 1 << 30))?
+    assert !accepted(share_of(id, (1 << 31) + 1, 1, 1))?
+    assert !accepted(share_of(id, 0, MAX_SHARE + 1, 1))? && !accepted(share_of(id, 0, 0, 1))?
+    assert !accepted(share_of(id, 0, 1, (1 << 30) + 1))?
+}
+
+test "a share finds what a local swarm finds, and leaves the machine alone" {
+    provide { Guest, std.sys.Host, std.tasks.PoolTasks } {
+        let net = network()
+        defer { std.sync.Shared.release_mutex(move net) }
+        provide { Direct(net) } {
+            let a = boot_shop()?
+            let before = settled_state(mut a)
+            let id = a.freeze("shop")?
+            let s = share_of(id, 9800, 60, 7919)
+            let got: Vec<Outcome> = []
+            while got.len() < 60 { for o in a.run_some(s, got.len().to_u32())? { got.push(o) } }
+            let wire: Vec<u8> = []
+            put_outcomes(mut wire, got)
+            let f = Fields.new(wire)
+            let back = f.outcomes(9800, 60)?
+            for o in back {
+                assert (o.future, o.verdict) == (o.future, if o.future == 9828 { Verdict.Failed } else { .Passed })
+            }
+            assert back[28].clock == 78009736
+            let crash = share_of(id, 9828, 1, 7919)
+            assert a.replay(crash)? == a.replay(crash)?
+            assert settled_state(mut a) == before
+            a.close()
+        }
+    }
+}
+
+test "a node keeps only a few frozen machines, and fetches only from live nodes" {
+    provide { Guest, std.sys.Host, std.tasks.PoolTasks } {
+        let net = network()
+        defer { std.sync.Shared.release_mutex(move net) }
+        provide { Direct(net) } {
+            let a = boot_shop()?
+            let first = a.freeze("shop")?
+            assert a.freeze("shop")? == first && a.images.len() == 1
+            for _ in 0..5u8 {
+                a.type_text("shop", "x")?
+                while a.turn(SLICE) {}
+                let _ = a.freeze("shop")?
+            }
+            assert a.images.len() == 4
+            // One in use stays, however many come after it.
+            let used = a.freeze("shop")?
+            for _ in 0..5u8 {
+                a.type_text("shop", "x")?
+                while a.turn(SLICE) {}
+                let _ = a.freeze("shop")?
+                assert a.run_some(share_of(used, 0, 1, 1), 0)?.len() == 1
+            }
+            let gone = try { let _ = a.image_bytes(first)?; false } catch { WireError.Refused { .. } => true, e => fail e }
+            assert gone
+            let s = share_of(first, 0, 1, 1)
+            s.source = "elsewhere"
+            let refused = try { a.fetch_image(s)?; false } catch { WireError.Refused { .. } => true, e => fail e }
+            assert refused
+            a.close()
+        }
+    }
+}

@@ -1,0 +1,175 @@
+namespace mitosis
+
+/// Part of a swarm for one node to run: `swarm`'s futures of the frozen machine called `image`,
+/// which the node at `source` has.
+pub struct Share { pub image: [u8; 32], pub source: str, pub swarm: Swarm }
+
+/// The most futures in one share. Small shares keep nodes evenly busy, and little is lost with one.
+pub const MAX_SHARE: u32 = 250
+priv const MAX_TEXT: u64 = 256
+priv const MAX_SPACING: u64 = 1 << 30
+priv const MAX_IMAGES: u64 = 4
+
+/// A frozen machine that this node can fork. `bytes` is what other nodes load.
+struct Image { id: [u8; 32], bytes: Vec<u8>, priv board: machine.Board, fd: i32 }
+
+pub fn Share.put(s: Share, mut out: Vec<u8>) {
+    out.push_bytes(s.image)
+    put_blob(mut out, s.source)
+    put_u32(mut out, s.swarm.start)
+    put_u32(mut out, s.swarm.count)
+    put_u64(mut out, s.swarm.spacing)
+    put_blob(mut out, s.swarm.keys)
+    put_blob(mut out, s.swarm.pass)
+}
+
+/// Users choose these values, so nothing here may make a node overflow or run for long.
+pub fn Fields.share(mut f: Fields) -> Share fails { WireError } {
+    let image = f.hash()?
+    let source = f.text()?
+    let start = f.u32()?
+    let count = f.u32()?
+    let spacing = f.u64()?
+    let keys = f.text()?
+    let pass = f.text()?
+    if count == 0 || count > MAX_SHARE || start > (1 << 31) || spacing > MAX_SPACING { fail refuse("the swarm is too large") }
+    if keys.len() > MAX_TEXT || pass.len() > MAX_TEXT { fail refuse("the text is too long") }
+    Share { image, source, swarm: Swarm { start, count, spacing, keys, pass } }
+}
+
+pub fn Fields.hash(mut f: Fields) -> [u8; 32] fails { WireError } {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = f.u8()? }
+    out
+}
+
+priv fn Verdict.code(v: Verdict) -> u8 {
+    match v {
+        .Passed => 0
+        .Failed => 1
+        .Hung => 2
+        .Stopped => 3
+        .Broken { why } => match why { .NoMemory => 4, .BadImage => 5, .InputRefused => 6 }
+    }
+}
+
+priv fn verdict_of(code: u8) -> Verdict fails { WireError } {
+    match code {
+        0 => .Passed
+        1 => .Failed
+        2 => .Hung
+        3 => .Stopped
+        4 => .Broken { why: .NoMemory }
+        5 => .Broken { why: .BadImage }
+        6 => .Broken { why: .InputRefused }
+        _ => fail .Malformed
+    }
+}
+
+pub fn put_outcomes(mut out: Vec<u8>, outcomes: Vec<Outcome>) {
+    for o in outcomes { out.push(o.verdict.code()); put_u64(mut out, o.clock) }
+}
+
+/// Reads the outcomes of `count` futures from `start` on.
+pub fn Fields.outcomes(mut f: Fields, start: u32, count: u32) -> Vec<Outcome> fails { WireError } {
+    let out: Vec<Outcome> = []
+    for i in 0..count {
+        let verdict = verdict_of(f.u8()?)?
+        out.push(Outcome { future: start + i, verdict, clock: f.u64()?, ram: 0 })
+    }
+    f.end()?
+    out
+}
+
+priv fn Node.image(n: Node, id: [u8; 32]) -> Option<u64> {
+    for i in 0..n.images.len() { if n.images[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Marks a frozen machine as just used. False when it is not kept here.
+priv fn Node.touch(mut n: Node, id: [u8; 32]) -> bool {
+    let i = n.image(id) ?? return false
+    if n.images.try_remove(i) is .Some(image) { n.images.push(image) }
+    true
+}
+
+/// Keeps a frozen machine for later forks. The one unused for longest makes room.
+priv fn Node.keep(mut n: Node, move bytes: Vec<u8>) -> [u8; 32] needs { Guest } fails { WireError } {
+    let id = std.hash.blake3(bytes[..])
+    if n.touch(id) { return id }
+    let m = try { Machine.load(bytes[..], n.build)? } catch {
+        CheckpointError.OtherBuild => fail refuse("the nodes run different builds of mitosis")
+        CheckpointError.NoMemory => fail refuse("the node is out of memory")
+        CheckpointError.Malformed | CheckpointError.Corrupt => fail refuse("the frozen machine is damaged")
+    }
+    let frozen = try { m.freeze()? } catch { _ => { m.stop(); fail refuse("the node is out of memory") } }
+    m.stop()
+    if n.images.len() >= MAX_IMAGES {
+        Guest.close(n.images[0].fd)
+        let _ = n.images.try_remove(0)
+    }
+    match frozen { Checkpoint { board, fd, pages: _ } => n.images.push(Image { id, bytes, board, fd }) }
+    id
+}
+
+/// Freezes a copy of a running machine for a swarm. The machine itself goes on.
+pub fn Node.freeze(mut n: Node, name: str) -> [u8; 32] needs { Guest, Cluster } fails { WireError } {
+    // Learn of nodes that have just joined. Machines that need an owner are offered again later.
+    let _ = n.renew()?
+    let i = n.running(name)?
+    if n.residents[i].stopped || n.residents[i].busy() { fail refuse("the machine is busy; fork it while it waits for input") }
+    let m = n.residents[i].lift()
+    let bytes = m.save(n.build)
+    let _ = m.detach()
+    n.keep(move bytes)?
+}
+
+/// The bytes of a frozen machine, for another node.
+pub fn Node.image_bytes(n: Node, id: [u8; 32]) -> Vec<u8> fails { WireError } {
+    let i = n.image(id) ?? fail refuse("the frozen machine is no longer kept")
+    n.images[i].bytes.clone()
+}
+
+/// Gets the frozen machine from the node that has it, unless it is here already.
+pub fn Node.fetch_image(mut n: Node, s: Share) needs { Guest, Cluster } fails { WireError } {
+    if n.touch(s.image) { return }
+    if !n.knows(s.source)? { fail refuse("${s.source} is not a live node") }
+    let bytes = Cluster.image(s.source, s.image)?
+    if std.hash.blake3(bytes[..]) != s.image { fail .Malformed }
+    let _ = n.keep(move bytes)?
+}
+
+/// Borrows a kept image as a checkpoint. `give_back` ends the loan without closing it.
+priv fn Node.lend(n: Node, id: [u8; 32]) -> Checkpoint fails { WireError } {
+    let i = n.image(id) ?? fail refuse("the frozen machine is no longer kept")
+    Checkpoint { board: n.images[i].board.clone(), fd: n.images[i].fd, pages: 0 }
+}
+priv fn give_back(move c: Checkpoint) { match c { Checkpoint { .. } => {} } }
+
+/// Runs the next few futures of a share, as many as take about a second if every one hangs.
+pub fn Node.run_some(mut n: Node, s: Share, done: u32) -> Vec<Outcome> needs { Guest, std.tasks.Tasks } fails { WireError } {
+    let _ = n.touch(s.image)
+    let c = n.lend(s.image)?
+    let count = std.num.min(s.swarm.count - done, 2 * std.tasks.Tasks.width().to_u32())
+    let part = Swarm { start: s.swarm.start + done, count, spacing: s.swarm.spacing, keys: s.swarm.keys.clone(), pass: s.swarm.pass.clone() }
+    let outcomes = part.run(c)
+    give_back(move c)
+    outcomes
+}
+
+/// Runs one future again. Answers with a digest of the whole machine afterwards, then its output.
+pub fn Node.replay(n: Node, s: Share) -> Vec<u8> needs { Guest } fails { WireError } {
+    let c = n.lend(s.image)?
+    let text: Vec<u8> = []
+    let digest: Option<[u8; 32]> = try {
+        let (m, _) = s.swarm.run_one(c, s.swarm.start, mut text)?
+        let d = m.digest()
+        m.stop()
+        .Some(d)
+    } catch { EngineError.NoMemory | EngineError.BadImage | EngineError.InputRefused => .None }
+    give_back(move c)
+    let out: Vec<u8> = []
+    out.push_bytes(digest ?? fail refuse("the future could not run"))
+    out.push_bytes(text[..])
+    out
+}
