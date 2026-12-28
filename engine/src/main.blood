@@ -59,6 +59,17 @@ priv enum Cli {
         @cli.Command(value_name: "ADDR", help: "the node to move it to") to: str,
         @cli.Command(value_name: "FILE", help: "the user secret") token_file: Option<str>,
     },
+    @cli.Command(help: "Fork a running machine and run every future across all nodes")
+    Fork {
+        @cli.Command(value_name: "ADDR", help: "the node that runs it") node: str,
+        @cli.Command(positional: true, help: "machine name") name: str,
+        @cli.Command(default: "p", help: "typed by each future, then Enter") after: str,
+        @cli.Command(default: " ok\n", help: "output that marks a healthy future") pass: str,
+        @cli.Command(default: "10000", value_name: "N", help: "futures to run") futures: u32,
+        @cli.Command(default: "0", value_name: "N", help: "number of the first future") start: u32,
+        @cli.Command(default: "7919", value_name: "N", help: "guest instructions between futures") spacing: u64,
+        @cli.Command(value_name: "FILE", help: "the user secret") token_file: Option<str>,
+    },
     @cli.Command(help: "List the machines on a node")
     Status {
         @cli.Command(value_name: "ADDR", help: "the node to ask") node: str,
@@ -73,7 +84,7 @@ priv struct SwarmArgs {
     priv replay: Option<u32>, priv times: u32,
 }
 
-priv const MAX_SHOWN: u32 = 20
+priv const MAX_SHOWN: u64 = 20
 priv const BOOT_LIMIT: u64 = 200000000
 
 priv fn Verdict.label(v: Verdict) -> str {
@@ -101,21 +112,52 @@ priv fn prepare(kernel: [u8], app: [u8], before: str) -> Checkpoint needs { Gues
     } catch { e => { m.stop(); fail e } }
 }
 
-priv fn swarm(s: Swarm, c: Checkpoint) -> u8 needs { Guest, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
-    let begin = std.sys.Clock.now()
-    let outcomes = s.run(c)
-    let ms = (std.sys.Clock.now() - begin) / 1000000
-    let passed = 0u32
+/// Prints what happened, and answers with the exit code.
+priv fn report(outcomes: Vec<Outcome>, ms: u64) -> u8 needs { std.sys.Stdio } {
+    let total = outcomes.len()
+    let passed = 0u64
     for o in outcomes { if o.verdict == .Passed { passed += 1 } }
-    say("${s.count} futures in $ms ms: $passed passed, ${s.count - passed} did not")
-    let shown = 0u32
+    say("$total futures in $ms ms: $passed passed, ${total - passed} did not")
+    let shown = 0u64
     for o in outcomes {
         if o.verdict == .Passed || shown == MAX_SHOWN { continue }
         say("future ${o.future}: ${o.verdict.label()} at clock ${o.clock}")
         shown += 1
     }
-    if s.count - passed > shown { say("and ${s.count - passed - shown} more") }
-    let code = exit_code(outcomes)
+    if total - passed > shown { say("and ${total - passed - shown} more") }
+    exit_code(outcomes)
+}
+
+/// Runs a swarm across all nodes, then replays the first failure on each of them.
+priv fn fork_machine(key: [u8; 32], node: str, name: str, s: Swarm) -> u8
+    needs { std.os.Libc, std.sys.Host } fails { WireError }
+{
+    let begin = std.sys.Clock.now()
+    let origin = freeze_on(key, node, name)?
+    let done = spread(key, origin, s)?
+    let code = report(done.outcomes, (std.sys.Clock.now() - begin) / 1000000)
+    for (at, count) in done.ran { say("$at ran $count") }
+    let bad = done.outcomes.find_index({ o: Outcome => o.verdict != .Passed }) ?? return code
+    let future = done.outcomes[bad].future
+    let first: Option<[u8; 32]> = .None
+    let same = 0u64
+    let asked = 0u64
+    for (at, count) in done.ran {
+        if count == 0 { continue }
+        asked += 1
+        let (digest, text) = try { replay_on(key, origin, s, at, future)? } catch { e => { say("$at could not replay it: ${e.text()}"); continue } }
+        if first is .None { first = .Some(digest); say("replay of $future: state ${std.enc.hex_32(digest)}\n$text") }
+        if first == .Some(digest) { same += 1 }
+    }
+    say("$same of $asked nodes replayed it identically")
+    code
+}
+
+priv fn swarm(s: Swarm, c: Checkpoint) -> u8 needs { Guest, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let begin = std.sys.Clock.now()
+    let outcomes = s.run(c)
+    let ms = (std.sys.Clock.now() - begin) / 1000000
+    let code = report(outcomes, ms)
     release(outcomes)
     code
 }
@@ -236,6 +278,8 @@ priv fn run(move args: Cli) -> u8
             put_blob(mut body, to)
             ask(node, token_file, MOVE, body[..])?
         }
+        .Fork { node, name, after, pass, futures, start, spacing, token_file } =>
+            fork_machine(read_key(.User, token_file)?, node, name, Swarm { start, count: futures, spacing, keys: "$after\r", pass })?
         .Status { node, token_file } => ask(node, token_file, STATUS, [])?
     }
 }

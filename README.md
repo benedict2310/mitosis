@@ -57,6 +57,20 @@ The secrets stop callers who do not have them, but traffic is not encrypted and 
 
 Keep the directory's `--state` file. Without it, the directory forgets who owns what.
 
+A machine only moves to a node that is live, which the directory decides. If other nodes reach a node at another address than the one it listens on, give it that address with `--advertise`.
+
+## Fork across nodes
+
+With a directory and any number of nodes running, start a machine that has the planted bug, type half a command, and fork it:
+
+```sh
+./build/mitosis start --node 127.0.0.1:7101 --kernel guest/kernel.elf --app guest/rare_window.elf buggy
+./build/mitosis type --node 127.0.0.1:7101 buggy ap
+./build/mitosis fork --node 127.0.0.1:7101 buggy
+```
+
+This runs 10,000 futures across all live nodes, reports the one that crashes, and replays it on each node. The original machine goes on undisturbed. `scripts/check_swarm.sh build/mitosis` does this with four nodes and kills one partway through a larger swarm.
+
 ## Lose a node
 
 Each node sends a copy of its changed machines to the directory every 5 seconds. If a node goes silent for 20 seconds, the other nodes restart its machines from those copies. Work since the last copy is lost.

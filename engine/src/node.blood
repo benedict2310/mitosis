@@ -2,6 +2,8 @@ namespace mitosis
 
 /// How a node reaches everyone else.
 pub service Cluster {
+    /// Where other nodes reach this one.
+    fn address() -> str;
     /// Time that goes on while the computer sleeps.
     fn now() -> u64;
     /// With `replace`, the machine's owner must have gone silent.
@@ -11,6 +13,8 @@ pub service Cluster {
     /// Stores a copy of a machine to restart it from.
     fn save(name: str, run: u64, epoch: u64, copy: [u8]) fails { WireError };
     fn fetch(name: str) -> Vec<u8> fails { WireError };
+    /// Gets a frozen machine from another node.
+    fn image(from: str, id: [u8; 32]) -> Vec<u8> fails { WireError };
     /// Hands a frozen machine to another node. A failure does not mean the node did not get it.
     fn offer(to: str, offer: [u8]) fails { WireError };
 }
@@ -80,14 +84,15 @@ priv fn Resident.turn(mut r: Resident, slice: u64) needs { Guest } {
 
 pub struct Node {
     priv run: u64
-    priv build: [u8; 32]
+    build: [u8; 32]
     priv lease: Lease
-    priv nodes: Vec<str>
+    nodes: Vec<str>
     residents: Vec<Resident>
+    images: Vec<Image>
 }
 
 /// `run` must differ for every start of every node.
-pub fn Node.new(run: u64, build: [u8; 32]) -> Node { Node { run, build, lease: Lease { end: 0 }, nodes: [], residents: [] } }
+pub fn Node.new(run: u64, build: [u8; 32]) -> Node { Node { run, build, lease: Lease { end: 0 }, nodes: [], residents: [], images: [] } }
 
 fn refuse(why: str) -> WireError { .Refused { why: why.clone() } }
 
@@ -119,6 +124,12 @@ pub fn Node.renew(mut n: Node) -> Vec<Orphan> needs { Cluster } fails { WireErro
     renewal.orphans.clone()
 }
 
+/// Whether a live node has this address. Asks the directory again if it is new.
+fn Node.knows(mut n: Node, at: str) -> bool needs { Cluster } fails { WireError } {
+    if !n.nodes.any({ known: str => known == at }) { let _ = n.renew()? }
+    n.nodes.any({ known: str => known == at })
+}
+
 /// Asks the directory about a frozen copy, then runs it or deletes it. If the directory cannot
 /// be reached the copy stays frozen.
 priv fn Node.settle(mut n: Node, i: u64) needs { Guest, Cluster } fails { WireError } {
@@ -137,7 +148,7 @@ priv fn Node.settle(mut n: Node, i: u64) needs { Guest, Cluster } fails { WireEr
 }
 
 /// The slot of a machine that is running here.
-priv fn Node.running(mut n: Node, name: str) -> u64 needs { Guest, Cluster } fails { WireError } {
+fn Node.running(mut n: Node, name: str) -> u64 needs { Guest, Cluster } fails { WireError } {
     let i = n.find(name) ?? fail refuse("no such machine on this node")
     n.settle(i)?
     if !(n.residents[i].hold is .Running { .. }) { fail refuse("the machine is not on this node") }
@@ -221,7 +232,7 @@ pub enum Moved { Away { bytes: u64 }, Stayed { why: str } }
 /// answer only explains a refusal; it never decides the outcome.
 pub fn Node.move_to(mut n: Node, name: str, to: str) -> Moved needs { Guest, Cluster } fails { WireError } {
     // The machine's whole memory goes to this address, so users may not choose just any.
-    if !n.nodes.any({ at: str => at == to }) { fail refuse("$to is not a live node") }
+    if !n.knows(to)? { fail refuse("$to is not a live node") }
     let i = n.running(name)?
     let _ = n.residents[i].hold.pause()
     let from = n.residents[i].hold.claimable() ?? fail refuse("the machine is not on this node")
