@@ -1,0 +1,97 @@
+namespace mitosis
+
+/// Bytes delivered to a guest, each at a guest clock value. With a checkpoint, it fixes the run.
+@derive(Copy)
+pub struct Input { pub at: u64, pub byte: u8 }
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Passed, Failed, Hung, Stopped, Broken { why: EngineError } }
+
+@derive(Copy, Eq)
+pub struct Outcome { pub future: u32, pub verdict: Verdict, pub clock: u64, priv ram: u64 }
+
+/// Futures of one checkpoint that differ only in when the remaining input arrives.
+pub struct Swarm {
+    pub start: u32 = 0
+    pub count: u32
+    pub spacing: u64
+    pub keys: str
+    pub pass: str
+    pub limit: u64 = 50000000
+    /// Keep every finished guest in memory until `release`.
+    pub hold: bool = false
+}
+
+pub fn Swarm.inputs(s: Swarm, from: u64, future: u32) -> Vec<Input> {
+    let at = from + future.to_u64() * s.spacing
+    let inputs: Vec<Input> = []
+    for i in 0..s.keys.len() { inputs.push(Input { at, byte: s.keys.byte(i) }) }
+    inputs
+}
+
+/// Plays `inputs` and runs until the guest is idle or `limit` instructions after the last one.
+pub fn Machine.play(mut m: Machine, inputs: Vec<Input>, limit: u64, mut out: Vec<u8>) -> Halt
+    needs { Guest } fails { EngineError }
+{
+    let last = m.clock()
+    for input in inputs {
+        if m.clock() < input.at {
+            let halt = m.run(input.at, mut out)
+            if halt is .Stopped(_) { return halt }
+        }
+        m.deliver(input.at, input.byte)?
+        last = input.at
+    }
+    let halt = m.run(last + limit, mut out)
+    if halt == .Reached { .Limit } else { halt }
+}
+
+priv fn contains(text: [u8], needle: [u8]) -> bool {
+    needle.len() == 0 || std.bytes.find(text, 0, text.len(), needle) < text.len()
+}
+
+pub fn Swarm.run_one(s: Swarm, c: Checkpoint, future: u32, mut out: Vec<u8>) -> (Machine, Verdict)
+    needs { Guest } fails { EngineError }
+{
+    let m = c.fork()?
+    let halt = try { m.play(s.inputs(m.clock(), future), s.limit, mut out)? } catch {
+        e => { m.stop(); fail e }
+    }
+    let verdict: Verdict = match halt {
+        .Idle => if contains(out[..], s.pass) { .Passed } else { .Failed }
+        .Limit | .Reached => .Hung
+        .Stopped { .. } => .Stopped
+    }
+    (m, verdict)
+}
+
+/// Forks and plays every future. Pair with `release`, which frees held guests.
+pub fn Swarm.run(s: Swarm, c: Checkpoint) -> Vec<Outcome> needs { Guest, std.tasks.Tasks } {
+    let futures: Vec<u32> = []
+    for i in 0..s.count { futures.push(s.start + i) }
+    std.tasks.par_map_dynamic(futures[..], 16, { future: u32 => s.outcome(c, future) })
+}
+
+priv fn Swarm.outcome(s: Swarm, c: Checkpoint, future: u32) -> Outcome needs { Guest } {
+    let out: Vec<u8> = []
+    try {
+        let (m, verdict) = s.run_one(c, future, mut out)?
+        let clock = m.clock()
+        let ram = if s.hold { m.detach() } else { m.stop(); 0 }
+        Outcome { future, verdict, clock, ram }
+    } catch { why => Outcome { future, verdict: .Broken { why }, clock: 0, ram: 0 } }
+}
+
+pub fn release(move outcomes: Vec<Outcome>) needs { Guest } {
+    for o in outcomes { if o.ram != 0 { Guest.unmap(o.ram) } }
+}
+
+/// 0 when every future passed, 2 when any could not run, otherwise 1.
+pub fn exit_code(outcomes: Vec<Outcome>) -> u8 {
+    let code = 0u8
+    for o in outcomes {
+        if o.verdict is .Broken { .. } { return 2 }
+        if o.verdict != .Passed { code = 1 }
+    }
+    code
+}

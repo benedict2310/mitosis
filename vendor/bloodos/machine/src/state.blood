@@ -1,0 +1,129 @@
+namespace machine
+
+priv const BASE: u64 = 0x40000000
+priv const DAIF: u64 = 0x3c0
+priv const NZCV: u64 = 0xf0000000
+
+@derive(Copy, Eq)
+priv enum Access { Fetch, Read, Write }
+
+@derive(Copy)
+priv enum Fault {
+    Unsupported
+    UnsupportedTranslation
+    PcAlignment
+    Abort { access: Access, va: u64, status: u64 }
+}
+
+@repr(C)
+pub struct Cpu {
+    x: [u64; 31] = [0; 31]
+    sp: [u64; 2] = [0; 2]
+    pc: u64 = 0
+    pstate: u64 = 0
+    vbar: u64 = 0
+    elr: u64 = 0
+    spsr: u64 = 0
+    esr: u64 = 0
+    far: u64 = 0
+    ttbr: u64 = 0
+    sctlr: u64 = 0
+    tcr: u64 = 0
+    mair: u64 = 0
+    tpidr_el0: u64 = 0
+    tpidr_el1: u64 = 0
+    cntkctl: u64 = 0
+    instruction: u32 = 0
+    stopped: u32 = 0
+    waiting: bool = false
+}
+
+@repr(C)
+pub struct Devices {
+    clock: u64 = 0
+    compare: u64 = 0
+    ctl: u64 = 0
+    irq_at: u64 = std.u64.MAX
+    ticks: u32 = 0
+    uart_mask: u32 = 0
+    active: u32 = 0
+    head: u32 = 0
+    len: u32 = 0
+    output: u32 = 0
+    pmr: u8 = 0
+    priority: u8 = 0
+    enabled: bool = false
+    distributor: bool = false
+    interface: bool = false
+    uart_target: bool = false
+    uart_enabled: bool = false
+    input: [u8; 1024] = [0; 1024]
+}
+
+@repr(C)
+pub struct Tlb {
+    // Tags pack (va & ~4095) | (pstate & 4) | gen, where gen cycles 8..=4088.
+    // Bits 63..39 are always zero in valid tags, so out-of-range VAs never hit.
+    // Offsets store verified full-page RAM offsets (pa_page - BASE), so device
+    // addresses below BASE never enter the TLB and always go through mmio.
+    gen: u64 = 8
+    fetch_tag: [u64; 32] = [0; 32]
+    fetch_off: [u64; 32] = [0; 32]
+    read_tag: [u64; 64] = [0; 64]
+    read_off: [u64; 64] = [0; 64]
+    write_tag: [u64; 32] = [0; 32]
+    write_off: [u64; 32] = [0; 32]
+}
+
+@repr(C)
+pub struct Board {
+    cpu: Cpu = Cpu {}
+    devices: Devices = Devices {}
+    tlb: Tlb = Tlb {}
+}
+
+priv fn invalidate_tlb(mut t: Tlb) {
+    let next = t.gen + 8
+    if next >= 4096 {
+        t.fetch_tag = [0; 32]
+        t.read_tag = [0; 64]
+        t.write_tag = [0; 32]
+        t.gen = 8
+    } else {
+        t.gen = next
+    }
+}
+
+priv fn user(c: Cpu) -> bool { (c.pstate & 4) == 0 }
+
+priv fn reg(c: Cpu, n: u32) -> u64 {
+    if n == 31 { 0 } else { c.x[n] }
+}
+
+priv fn set_reg(mut c: Cpu, n: u32, value: u64) {
+    if n != 31 { c.x[n] = value }
+}
+
+priv fn base(c: Cpu, n: u32) -> u64 {
+    if n == 31 { c.sp[c.pstate & 1] } else { reg(c, n) }
+}
+
+priv fn set_base(mut c: Cpu, n: u32, value: u64) {
+    if n == 31 { c.sp[c.pstate & 1] = value }
+    else { set_reg(mut c, n, value) }
+}
+
+priv fn mask(bits: u32) -> u64 { std.u64.MAX >> (64 - bits) }
+
+priv fn sign(value: u64, bits: u32) -> u64 {
+    let high = 1u64 << (bits - 1)
+    ((value & mask(bits)) ^ high).wrapping_sub(high)
+}
+
+priv fn vector(mut c: Cpu, elr: u64, irq: bool) -> u64 {
+    let offset = if user(c) { 0x400u64 } else if (c.pstate & 1) != 0 { 0x200u64 } else { 0u64 }
+    c.elr = elr
+    c.spsr = c.pstate
+    c.pstate = (c.pstate & NZCV) | DAIF | 5
+    c.vbar.wrapping_add(offset + if irq { 0x80u64 } else { 0u64 })
+}

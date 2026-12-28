@@ -1,0 +1,179 @@
+# Mitosis: a cluster that forks running operating systems
+
+Status: proposed, 28 December 2026. "Mitosis" is a working name.
+
+## What we are building
+
+Mitosis runs BloodOS machines on a set of nodes. Its core operation is **fork**: take a machine that is running, and create thousands of live copies that continue from that exact moment. Moving, rewinding and recovering a machine are all built from the same parts.
+
+### The demo
+
+1. A service with a rare timing bug runs normally on a four-node cluster.
+2. The presenter presses **Fork**. A wall of 10,000 tiles fills in, one per live OS, spread over the nodes. In each copy, the next request arrives at a slightly different time.
+3. Nearly all tiles turn green. A few, or just one, turn red.
+4. Clicking a red tile replays that exact failure. The presenter rewinds to before the crash and steps forward into it.
+5. The presenter deploys the fixed app and forks again with the same timings. Every tile is green.
+6. A healthy machine moves to another node halfway through a typed command. The presenter pulls the plug on the old node, and the command finishes.
+
+Claim to use: "stock Kubernetes cannot fork a running pod." Do not claim that nobody has done this: microVM systems such as Firecracker can clone from snapshots.
+
+## What has been tested
+
+Step 1 is now built in Blood, with about 70 lines of C for guest memory. On one 8-core x86-64 VM, 10,000 forks took 0.7-0.9 s, and 100 of 100 replays matched.
+
+The results below are older. They come from a throwaway C program around BloodOS's Blood interpreter, on one 8-core x86-64 VM. "Nodes" were four separate processes talking over TCP on that VM, with two threads each.
+
+| Question | Result |
+|---|---|
+| Can we fork 10,000 machines from one paused mid-command? | Yes, in 0.7-0.9 s including finishing the command. About 33 KiB extra memory each. |
+| Can we fork 50,000? | Yes, in 4.8 s, using about 1.7 GB. |
+| Can forks run on separate node processes? | Yes. 10,000 across four nodes took 0.8-1.0 s, sending 1.2 MB in total. |
+| Can this find a rare timing crash? | Yes. One run found 1 crash in 10,000. See the note below. |
+| Does a crash replay exactly? | Yes. 100 of 100 replays ended with identical memory, CPU and device state. |
+| Does the fix hold? | Yes. The corrected app had no crashes in two sets of 10,000 timings, including the set that had exposed the bug. |
+| Can a machine move mid-command? | Yes, to another process in 17-25 ms including finishing the command, sending 283 KiB. |
+
+**Note on finding the bug.** The test app reads the clock twice. If a two-second window ends between the reads, it indexes past an array and Blood stops it. Four different sets of 10,000 timings found 0, 1, 0 and 3 crashes. The search is a sample, so one press of Fork can miss. The demo should either use a recorded set of timings that is known to fail, and say so, or let the presenter press Fork again.
+
+**Not tested yet:** real network links, ARM64 nodes, compute-heavy guests, long-running guests, and all of this written in Blood instead of C.
+
+## Why it works
+
+- **A machine is plain data.** It is 32 MiB of RAM, mostly empty, plus 3,536 bytes of CPU and device state containing no host addresses.
+- **Memory is shared until written.** Every fork maps the same saved RAM privately. The host copies a 4 KiB page only when a fork changes it.
+- **The guest has no hidden inputs.** Its clock counts instructions. The only things that enter from outside are serial bytes and the time at which they arrive. Recording those is enough to reproduce a run.
+
+## Concepts
+
+| Name | Meaning |
+|---|---|
+| Machine | One running BloodOS. It has an ID, a parent, an owner node and an ownership number. |
+| Checkpoint | A frozen machine: CPU and device state plus a list of page hashes. It never changes and is named by its BLAKE3 hash. |
+| Input log | Every byte sent to a machine, with the guest clock value at which it arrived. |
+| Future | A checkpoint plus one variation of what happens next. |
+| Swarm | A set of futures started from one checkpoint, with a rule for sorting the results. |
+| Runner | A process on a node that hosts many machines. |
+
+Any past moment is a checkpoint, plus the input log after it, plus an instruction count. **Rewind** restores the nearest earlier checkpoint and runs forward to the chosen count.
+
+## Architecture
+
+```text
+   browser wall / CLI
+          |
+          v
+   +---------------+      desired state, ownership,
+   | control plane |----- swarms and results (pkg/kv)
+   +---------------+
+     |     |     |        commands, heartbeats, results
+     v     v     v
+  +------+ +------+ +------+
+  | node | | node | | node |   checkpoints pass directly
+  +------+ +------+ +------+   between nodes
+     |
+     +-- runner: up to 2,500 forks
+     +-- runner: long-lived machines
+```
+
+### Control plane
+
+One Blood process. It stores state in Blood's `pkg/kv`, compares desired state with what nodes report, and issues the difference as commands. Every command has an ID and can be repeated safely. If it stops, machines keep running until their leases end. It has no standby in v1.
+
+### Node agent
+
+One Blood process per node. It starts runners, keeps a checkpoint store, sends a heartbeat, and accepts HTTP requests for services on that node.
+
+### Runner
+
+The runner embeds BloodOS's interpreter. It holds many machines in one process and spreads them over the available cores in short turns. An idle machine uses no CPU.
+
+**This changes the first outline, which gave each machine its own process.** That costs about 2.5 MiB per machine, or 25 GB for 10,000. Sharing a runner costs about 33 KiB. The price is that a runner crash takes its machines with it. We limit that by keeping long-lived machines in separate runners from swarms. A lost swarm runner is simply rerun from its checkpoint.
+
+Blood's standard library maps files read-only, so private writable mapping needs a small C boundary. It is the only C we plan to add. It exposes three calls: map a checkpoint, unmap it, and list changed pages.
+
+## Main flows
+
+### Fork a swarm
+
+1. The runner pauses the machine between instructions, writes a checkpoint, and lets the original continue.
+2. The control plane divides the futures among nodes by free cores.
+3. Each node fetches only the pages it is missing and checks their hashes.
+4. Runners start the futures. Each has an instruction limit so a hung guest cannot run for ever.
+5. Nodes return compact results in batches: future number, result, output hash and crash address.
+6. The control plane groups matching failures. It keeps only the future's recipe, not its memory, because the recipe recreates it.
+
+v1 supports two variations: **arrival time** and **a list of different inputs**. A result is passed, faulted, hung, or gave different output.
+
+**Forks cannot reach the outside world.** Their output is captured. Only the original machine can answer real requests, otherwise one request would get 10,000 replies.
+
+### Move a machine
+
+1. The source pauses the machine and seals a checkpoint.
+2. The target fetches it, checks it, and reports ready without running it.
+3. The control plane records the target as owner and raises the ownership number, in one transaction. This is the moment the move happens.
+4. The target runs the machine. The source deletes its copy.
+
+If the source never learns the outcome, it stays paused and asks. It never guesses.
+
+### Lose a node
+
+Each node holds a lease that it renews with heartbeats. A node that cannot renew must pause its long-lived machines before the lease ends. The control plane waits for the lease plus a safety margin before starting a machine elsewhere. A network split can therefore cause a pause, but not two running owners.
+
+In v1 the machine restarts from its last checkpoint, so work since then is lost. The demo avoids this by moving the machine before pulling the plug. A later version can store each input before delivering it, then replay to the exact point of failure.
+
+### Serve a request
+
+The node accepts HTTP and forks a warm checkpoint for each request, passes the request over serial, and returns the output. Input and output are limited to 4,096 bytes each by BloodOS.
+
+## Commands
+
+```sh
+mitosis node ls
+mitosis run app.blood --name shop
+mitosis fork shop --futures 10000 --vary arrival --spacing 12511
+mitosis swarm show s-17 --failed
+mitosis replay s-17/1425 --back 5000
+mitosis move shop --to node-3
+```
+
+## The wall
+
+A page served by the control plane. It draws 10,000 tiles on one canvas and receives results in batches. Selecting a tile shows its console, its variation, the crash address, and a slider over instruction counts. The slider runs a real replay on a node; it is not a recording.
+
+## Safety and correctness
+
+- **Model check** the move and lease rules with Blood's `pkg/verify`. The property: at most one node runs a given machine ID. Include lost, repeated and late messages, restarts, and network splits.
+- **Simulate** the control plane and nodes with Blood's simulated network and clock.
+- **Replay test in CI:** run the same futures twice and compare full state. Do this between x86-64 and ARM64 before allowing mixed clusters.
+- **Version check:** each checkpoint names the interpreter build that made it. Another build refuses it.
+
+## Security limits
+
+Blood is early pre-alpha and its TLS is unaudited. v1 is for trusted apps on a private network, with WireGuard carrying traffic between nodes. Nodes and users authenticate with separate tokens. A node checks sizes, page numbers and hashes before it loads a checkpoint. We do not claim that a hostile guest is contained.
+
+## Not in v1
+
+Kubernetes API compatibility, containers, Linux programs, persistent volumes, control plane failover, and networking inside the guest.
+
+## Build order
+
+| Step | Contents | Finished when |
+|---|---|---|
+| 1. Fork engine | Pinned BloodOS, runner in Blood, checkpoints, input log, replay | 10,000 forks finish in under 2 s on one 8-core node, and 100 of 100 replays match |
+| 2. Two nodes | Node agent, page transfer, move, ownership rules, model check | A machine moves mid-command between two real machines, and the model check passes |
+| 3. Swarms | Control plane, scheduling, result groups, CLI | One command forks across four nodes and finds the planted bug |
+| 4. The wall | Tiles, console, rewind slider | The whole demo runs from the browser |
+| 5. Services | HTTP requests, replicas, draining and node loss | A node can be drained while its services keep answering |
+
+Step 1 is finished on a virtual machine. It keeps guest memory in C, because Blood has no copy-on-write mapping.
+
+## Main risks
+
+| Risk | Response |
+|---|---|
+| Blood changes and breaks the build | Pin the compiler and upgrade on purpose |
+| Interpreted guests are slow | Measure in step 1. Keep the demo app small and I/O-bound |
+| A swarm misses the bug | Use a recorded set of timings, and say so |
+| BloodOS takes no outside changes | Keep a pinned copy with its MIT notice, and few local changes |
+
+Pinned starting point: BloodOS commit `adee70b`, Blood 0.0.24 for the guest and 0.0.25 for the host.

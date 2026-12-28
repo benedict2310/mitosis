@@ -1,0 +1,98 @@
+namespace mitosis
+
+priv const KERNEL: str = "guest/kernel.elf"
+priv const BUGGY: str = "guest/rare_window.elf"
+
+priv fn swarm_of(start: u32, count: u32) -> Swarm {
+    Swarm { start, count, spacing: 7919, keys: "p\r", pass: " ok\n" }
+}
+
+priv fn frozen(app: str) -> Checkpoint needs { Guest, std.sys.Fs } fails { EngineError, std.sys.IoError } {
+    let kernel = std.sys.Fs.read(KERNEL)?
+    let program = std.sys.Fs.read(app)?
+    prepare(kernel[..], program[..], "ap")?
+}
+
+test "the known rare future fails and its neighbours pass" {
+    provide { Guest, std.sys.Host, std.tasks.PoolTasks } {
+        let c = frozen(BUGGY)?
+        let outcomes = swarm_of(9820, 16).run(c)
+        c.close()
+        for o in outcomes {
+            assert (o.verdict == .Failed) == (o.future == 9828)
+        }
+    }
+}
+
+test "the fixed app passes where the buggy one fails" {
+    provide { Guest, std.sys.Host, std.tasks.PoolTasks } {
+        let c = frozen("guest/rare_window_fixed.elf")?
+        let outcomes = swarm_of(9820, 16).run(c)
+        c.close()
+        for o in outcomes { assert o.verdict == .Passed }
+    }
+}
+
+priv fn start_state(c: Checkpoint) -> Option<[u8; 32]> needs { Guest } {
+    try {
+        let m = c.fork()?
+        let digest = m.digest()
+        m.stop()
+        .Some(digest)
+    } catch { EngineError.NoMemory | EngineError.BadImage | EngineError.InputRefused => .None }
+}
+
+priv fn end_state(c: Checkpoint, future: u32) -> Option<[u8; 32]> needs { Guest } {
+    let out: Vec<u8> = []
+    try {
+        let (m, _) = swarm_of(0, 0).run_one(c, future, mut out)?
+        let digest = m.digest()
+        m.stop()
+        .Some(digest)
+    } catch { EngineError.NoMemory | EngineError.BadImage | EngineError.InputRefused => .None }
+}
+
+test "replays end in the same full machine state and other futures do not" {
+    provide { Guest, std.sys.Host } {
+        let c = frozen(BUGGY)?
+        let first = end_state(c, 9828)
+        let again = end_state(c, 9828)
+        let other = end_state(c, 9829)
+        c.close()
+        assert first is .Some(_)
+        assert first == again
+        assert first != other
+    }
+}
+
+test "running a fork leaves its checkpoint untouched" {
+    provide { Guest, std.sys.Host } {
+        let c = frozen(BUGGY)?
+        let before = start_state(c)
+        let ran = end_state(c, 1)
+        let after = start_state(c)
+        c.close()
+        assert before is .Some(_)
+        assert before != ran
+        assert before == after
+    }
+}
+
+test "a broken kernel image is refused" {
+    provide { Guest } {
+        let refused = try { Machine.boot("nope", boot_record("")?[..])?.stop(); false } catch {
+            EngineError.BadImage => true
+            EngineError.NoMemory | EngineError.InputRefused => false
+        }
+        assert refused
+    }
+}
+
+test "a future that could not run outranks one that failed" {
+    let passed = Outcome { future: 0, verdict: .Passed, clock: 0, ram: 0 }
+    let failed = Outcome { future: 1, verdict: .Failed, clock: 0, ram: 0 }
+    let broken = Outcome { future: 2, verdict: .Broken { why: .NoMemory }, clock: 0, ram: 0 }
+    assert exit_code([passed]) == 0
+    assert exit_code([passed, failed]) == 1
+    assert exit_code([failed, broken]) == 2
+}

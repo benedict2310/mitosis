@@ -1,0 +1,122 @@
+namespace mitosis
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(help: "BloodOS kernel image") kernel: str,
+    @cli.Command(help: "application image, run in the guest as `app`") app: str,
+    @cli.Command(default: "ap", help: "typed before the machine is frozen") before: str,
+    @cli.Command(default: "p", help: "typed by each future, then Enter") after: str,
+    @cli.Command(default: " ok\n", help: "output that marks a healthy future") pass: str,
+    @cli.Command(default: "10000", value_name: "N", help: "futures to run") futures: u32,
+    @cli.Command(default: "0", value_name: "N", help: "number of the first future") start: u32,
+    @cli.Command(default: "7919", value_name: "N", help: "guest instructions between futures") spacing: u64,
+    @cli.Command(help: "keep all futures in memory until the last one finishes") hold: bool,
+    @cli.Command(value_name: "N", help: "replay this future instead of running a swarm") replay: Option<u32>,
+    @cli.Command(default: "100", value_name: "N", help: "times to replay it") times: u32,
+}
+
+priv const MAX_SHOWN: u32 = 20
+priv const BOOT_LIMIT: u64 = 200000000
+
+priv fn Verdict.label(v: Verdict) -> str {
+    match v {
+        .Passed => "passed"
+        .Failed => "failed"
+        .Hung => "hung"
+        .Stopped => "stopped"
+        .Broken { why } => "could not run ($why)"
+    }
+}
+
+priv fn prepare(kernel: [u8], app: [u8], before: str) -> Checkpoint needs { Guest } fails { EngineError } {
+    let m = Machine.boot(kernel, boot_record(app)?[..])?
+    try {
+        let out: Vec<u8> = []
+        if m.run(BOOT_LIMIT, mut out) != .Idle { fail .BadImage }
+        for i in 0..before.len() {
+            m.deliver(m.clock(), before.byte(i))?
+            if m.run(BOOT_LIMIT, mut out) != .Idle { fail .BadImage }
+        }
+        let c = m.freeze()?
+        m.stop()
+        c
+    } catch { e => { m.stop(); fail e } }
+}
+
+priv fn swarm(s: Swarm, c: Checkpoint) -> u8 needs { Guest, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let begin = std.sys.Clock.now()
+    let outcomes = s.run(c)
+    let ms = (std.sys.Clock.now() - begin) / 1000000
+    let passed = 0u32
+    for o in outcomes { if o.verdict == .Passed { passed += 1 } }
+    say("${s.count} futures in $ms ms: $passed passed, ${s.count - passed} did not")
+    let shown = 0u32
+    for o in outcomes {
+        if o.verdict == .Passed || shown == MAX_SHOWN { continue }
+        say("future ${o.future}: ${o.verdict.label()} at clock ${o.clock}")
+        shown += 1
+    }
+    if s.count - passed > shown { say("and ${s.count - passed - shown} more") }
+    let code = exit_code(outcomes)
+    release(outcomes)
+    code
+}
+
+priv fn replay(s: Swarm, c: Checkpoint, future: u32, times: u32) -> u8
+    needs { Guest, std.sys.Stdio } fails { EngineError }
+{
+    let first: Option<[u8; 32]> = .None
+    let same = 0u32
+    for i in 0..times {
+        let out: Vec<u8> = []
+        let (m, verdict) = s.run_one(c, future, mut out)?
+        let digest = m.digest()
+        m.stop()
+        if i == 0 {
+            first = .Some(digest)
+            say("future $future: ${verdict.label()}, state ${std.enc.hex_32(digest)}")
+            say(std.text.from_utf8_lossy(out[..]))
+        }
+        if first == .Some(digest) { same += 1 }
+    }
+    say("$same of $times replays identical")
+    if same == times { 0 } else { 1 }
+}
+
+priv fn run(args: Cli) -> u8 needs { Guest, std.sys.Host, std.tasks.Tasks } fails { EngineError, std.sys.IoError } {
+    let kernel = std.sys.Fs.read(args.kernel)?
+    let app = std.sys.Fs.read(args.app)?
+    let c = prepare(kernel[..], app[..], args.before)?
+    let s = Swarm { start: args.start, count: args.futures, spacing: args.spacing, keys: "${args.after}\r", pass: args.pass.clone(), hold: args.hold }
+    let code = try {
+        match args.replay {
+            .Some(future) => replay(s, c, future, args.times)?
+            .None => swarm(s, c)
+        }
+    } catch { e => { c.close(); fail e } }
+    c.close()
+    code
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("$line\n")? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("mitosis: could not print: $kind")
+    }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("mitosis: $message")
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { Guest, std.tasks.PoolTasks } {
+        let args: Cli = try { cli.try_parse_env_as<Cli>("mitosis", "")? } catch { u => return cli.report(u) }
+        try { run(args)? } catch {
+            EngineError.NoMemory => complain("out of memory or file handles")
+            EngineError.BadImage => complain("the kernel or app did not boot to an idle shell")
+            EngineError.InputRefused => complain("the guest stopped accepting input")
+            std.sys.IoError { kind, .. } => complain("could not read an image: $kind")
+        }
+    }
+}

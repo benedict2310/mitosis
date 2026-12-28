@@ -1,0 +1,309 @@
+namespace machine
+
+// 16-bit truth tables over nzcv=(N<<3)|(Z<<2)|(C<<1)|V for cond>>1 in 0..3 and 4..7.
+priv const COND_LO: u64 = 0xaaaaff00ccccf0f0
+priv const COND_HI: u64 = 0xffff0a05aa550c0c
+
+priv fn condition(c: Cpu, cond: u32) -> bool {
+    if cond >= 14 { return true }
+    let nzcv = ((c.pstate >> 28) & 15).to_u32()
+    let word = if (cond & 8) == 0 { COND_LO } else { COND_HI }
+    let bit = ((word >> (((cond & 6) << 3) | nzcv)) & 1).to_u32()
+    (bit ^ (cond & 1)) != 0
+}
+
+priv fn flags(mut c: Cpu, value: u64, width: u32, carry: bool, overflow: bool) {
+    let nzcv = ((value >> (width - 1)) << 31) |
+        (if value == 0 { 0x40000000u64 } else { 0u64 }) |
+        (if carry { 0x20000000u64 } else { 0u64 }) |
+        (if overflow { 0x10000000u64 } else { 0u64 })
+    c.pstate = (c.pstate & ~NZCV) | nzcv
+}
+
+priv fn add(mut c: Cpu, left: u64, right: u64, i: u32, width: u32, carry: bool) -> u64 {
+    let bits = mask(width)
+    let a = left & bits
+    let b = (if (i & 0x40000000) != 0 { ~right } else { right }) & bits
+    let value = a.wrapping_add(b).wrapping_add(if carry { 1 } else { 0 }) & bits
+    if (i & 0x20000000) != 0 {
+        let overflow = ((a ^ value) & (b ^ value)) >> (width - 1) != 0
+        flags(mut c, value, width, value < a || (carry && value == a), overflow)
+    }
+    value
+}
+
+priv fn rotate(x: u64, count: u32, width: u32) -> u64 {
+    if count == 0 { x } else { ((x >> count) | (x << (width - count))) & mask(width) }
+}
+
+priv fn shift(input: u64, kind: u32, count: u32, width: u32) -> u64 fails { Fault } {
+    if count >= width { fail .Unsupported }
+    let x = input & mask(width)
+    match kind {
+        0 => (x << count) & mask(width)
+        1 => x >> count
+        2 => sign(x >> count, width - count) & mask(width)
+        _ => rotate(x, count, width)
+    }
+}
+
+priv fn logical_mask(i: u32, width: u32) -> u64 fails { Fault } {
+    let s = (i >> 10) & 63
+    let code = ((i >> 16) & 64) | (~s & 63)
+    if code < 2 { fail .Unsupported }
+    let len = 1u32 << (31 - code.leading_zeros())
+    let ones = (s & (len - 1)) + 1
+    if len > width || ones == len { fail .Unsupported }
+    let value = rotate(mask(ones), (i >> 16) & (len - 1), len)
+    while len < width {
+        value |= value << len
+        len *= 2
+    }
+    value
+}
+
+priv fn signed_div(a: u64, b: u64) -> u64 {
+    let left = if a >> 63 == 0 { a } else { 0u64.wrapping_sub(a) }
+    let right = if b >> 63 == 0 { b } else { 0u64.wrapping_sub(b) }
+    let quotient = left / right
+    if (a ^ b) >> 63 == 0 { quotient } else { 0u64.wrapping_sub(quotient) }
+}
+
+priv fn multiply_high(a: u64, b: u64, signed: bool) -> u64 {
+    let lo = mask(32)
+    let al = a & lo
+    let ah = a >> 32
+    let bl = b & lo
+    let bh = b >> 32
+    let mid = ah * bl + ((al * bl) >> 32)
+    let high = ah * bh + (mid >> 32) + (((mid & lo) + al * bh) >> 32)
+    if signed {
+        if a >> 63 != 0 { high = high.wrapping_sub(b) }
+        if b >> 63 != 0 { high = high.wrapping_sub(a) }
+    }
+    high
+}
+
+priv fn reverse_or_count(a: u64, count: u32, width: u32) -> u64 fails { Fault } {
+    match count {
+        0 => a.reverse_bits() >> (64 - width)
+        1 => ((a & 0x00ff00ff00ff00ff) << 8) | ((a & 0xff00ff00ff00ff00) >> 8)
+        2 => rotate(a.swap_bytes(), 32, 64)
+        3 if width == 64 => a.swap_bytes()
+        4 => a.leading_zeros() - (64 - width.to_u64())
+        5 => {
+            let x = if a >> (width - 1) == 0 { a } else { ~a & mask(width) }
+            x.leading_zeros() - (65 - width.to_u64())
+        }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn integer_imm(mut c: Cpu, i: u32) fails { Fault } {
+    let d = i & 31
+    let op = (i >> 29) & 3
+    match (i >> 23) & 7 {
+        2 => {
+            let n = (i >> 5) & 31
+            let imm = ((i >> 10) & 4095).to_u64() << if (i & 0x00400000) != 0 { 12u32 } else { 0u32 }
+            let left = base(c, n)
+            if (i >> 31) != 0 {
+                match op {
+                    0 => set_base(mut c, d, left.wrapping_add(imm))
+                    2 => set_base(mut c, d, left.wrapping_sub(imm))
+                    1 => {
+                        let value = left.wrapping_add(imm)
+                        flags(mut c, value, 64, value < left, ((left ^ value) & (imm ^ value)) >> 63 != 0)
+                        set_reg(mut c, d, value)
+                    }
+                    _ => {
+                        let value = left.wrapping_sub(imm)
+                        flags(mut c, value, 64, left >= imm, ((left ^ imm) & (left ^ value)) >> 63 != 0)
+                        set_reg(mut c, d, value)
+                    }
+                }
+            } else if (op & 1) == 0 {
+                let value = (if op == 0 { left.wrapping_add(imm) } else { left.wrapping_sub(imm) }) & 0xffffffff
+                set_base(mut c, d, value)
+            } else {
+                let value = add(mut c, left, imm, i, 32, op >= 2)
+                set_reg(mut c, d, value)
+            }
+        }
+        0 | 1 => {
+            let offset = sign((((i >> 5) & 0x7ffff) << 2 | op).to_u64(), 21)
+            let addr = if (i >> 31) != 0 {
+                (c.pc & ~4095u64).wrapping_add(offset << 12)
+            } else { c.pc.wrapping_add(offset) }
+            set_reg(mut c, d, addr)
+        }
+        5 => {
+            let width = if (i >> 31) == 0 { 32u32 } else { 64u32 }
+            let bits = if width == 32 { 0xffffffffu64 } else { std.u64.MAX }
+            let pos = ((i >> 21) & 3) * 16
+            if pos >= width { fail .Unsupported }
+            let imm = ((i >> 5) & 0xffff).to_u64() << pos
+            let value = match op {
+                0 => ~imm
+                2 => imm
+                3 => (reg(c, d) & ~(0xffffu64 << pos)) | imm
+                _ => fail .Unsupported
+            }
+            set_reg(mut c, d, value & bits)
+        }
+        4 => {
+            let width = if (i >> 31) == 0 { 32u32 } else { 64u32 }
+            let bits = if width == 32 { 0xffffffffu64 } else { std.u64.MAX }
+            let a = reg(c, (i >> 5) & 31) & bits
+            let right = logical_mask(i, width)?
+            let value = match op {
+                0 => a & right
+                1 => a | right
+                2 => a ^ right
+                _ => {
+                    let res = a & right
+                    flags(mut c, res, width, false, false)
+                    res
+                }
+            }
+            if op != 3 { set_base(mut c, d, value & bits) } else { set_reg(mut c, d, value & bits) }
+        }
+        6 => {
+            let sf = i >> 31
+            let width = if sf == 0 { 32u32 } else { 64u32 }
+            let bits = if width == 32 { 0xffffffffu64 } else { std.u64.MAX }
+            let k = (i >> 22) & 3
+            let count = (i >> 10) & 63
+            let r = (i >> 16) & 63
+            if k != sf || count >= width || r >= width || op == 3 { fail .Unsupported }
+            let a = reg(c, (i >> 5) & 31) & bits
+            let src = if count >= r { a >> r } else { a }
+            let pos = if count >= r { 0u32 } else { width - r }
+            let len = if count >= r { count - r + 1 } else { count + 1 }
+            let field = mask(len)
+            let value = match op {
+                0 => sign(src, len) << pos
+                1 => (reg(c, d) & ~(field << pos)) | ((src & field) << pos)
+                _ => (src & field) << pos
+            }
+            set_reg(mut c, d, value & bits)
+        }
+        7 => {
+            let sf = i >> 31
+            let width = if sf == 0 { 32u32 } else { 64u32 }
+            let bits = if width == 32 { 0xffffffffu64 } else { std.u64.MAX }
+            let k = (i >> 22) & 3
+            let count = (i >> 10) & 63
+            if (i & 0x60200000) != 0 || (k & 1) != sf || count >= width { fail .Unsupported }
+            let a = reg(c, (i >> 5) & 31) & bits
+            let b = reg(c, (i >> 16) & 31) & bits
+            let value = if count == 0 { b } else { (a << (width - count)) | (b >> count) }
+            set_reg(mut c, d, value & bits)
+        }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn integer_reg_dp(mut c: Cpu, i: u32) fails { Fault } {
+    let d = i & 31
+    let width = if (i >> 31) == 0 { 32u32 } else { 64u32 }
+    let bits = if width == 32 { 0xffffffffu64 } else { std.u64.MAX }
+    let op = (i >> 29) & 3
+    let k = (i >> 22) & 3
+    let count = (i >> 10) & 63
+    let b = reg(c, (i >> 16) & 31) & bits
+    if (i & 0x01000000) == 0 {
+        let a = reg(c, (i >> 5) & 31) & bits
+        let shifted = if count == 0 { b } else { shift(b, k, count, width)? }
+        let right = if (i & 0x200000) != 0 { shifted ^ bits } else { shifted }
+        let value = match op {
+            0 => a & right
+            1 => a | right
+            2 => a ^ right
+            _ => {
+                let res = a & right
+                flags(mut c, res, width, false, false)
+                res
+            }
+        }
+        set_reg(mut c, d, value & bits)
+        return
+    }
+    let n = (i >> 5) & 31
+    if (i & 0x00200000) == 0 {
+        if k == 3 { fail .Unsupported }
+        let a = reg(c, n) & bits
+        let right = if count == 0 { b } else { shift(b, k, count, width)? }
+        let value = add(mut c, a, right, i, width, op >= 2)
+        set_reg(mut c, d, value)
+        return
+    }
+    if (i & 0x00e00000) != 0x00200000 { fail .Unsupported }
+    let ext = (i >> 13) & 7
+    let len = 8u32 << (ext & 3)
+    if (count & 7) > 4 { fail .Unsupported }
+    let right = if ext < 4 { b & mask(len) } else { sign(b, len) }
+    let left = base(c, n)
+    let value = add(mut c, left, right << (count & 7), i, width, op >= 2)
+    if (op & 1) == 0 { set_base(mut c, d, value) } else { set_reg(mut c, d, value) }
+}
+
+priv fn integer_reg_misc(mut c: Cpu, i: u32) fails { Fault } {
+    let d = i & 31
+    let width = if (i >> 31) == 0 { 32u32 } else { 64u32 }
+    let bits = if width == 32 { 0xffffffffu64 } else { std.u64.MAX }
+    let a = reg(c, (i >> 5) & 31) & bits
+    let m = (i >> 16) & 31
+    let b = reg(c, m) & bits
+    let op = (i >> 29) & 3
+    let count = (i >> 10) & 63
+    let value = if (i & 0x3fe00800) == 0x1a800000 {
+        if condition(c, (i >> 12) & 15) { a }
+        else { (if op == 2 { ~b } else { b }).wrapping_add(((i >> 10) & 1).to_u64()) }
+    } else if (i & 0x7f000000) == 0x1b000000 {
+        let acc = reg(c, count & 31)
+        let kind = (i >> 21) & 7
+        let product = match kind {
+            0 => a.wrapping_mul(b)
+            1 if width == 64 => sign(a, 32).wrapping_mul(sign(b, 32))
+            5 if width == 64 => (a & mask(32)) * (b & mask(32))
+            2 | 6 if width == 64 && (i & 0xfc00) == 0x7c00 => {
+                set_reg(mut c, d, multiply_high(a, b, kind == 2))
+                return
+            }
+            _ => fail .Unsupported
+        }
+        if (i & 0x8000) == 0 { acc.wrapping_add(product) } else { acc.wrapping_sub(product) }
+    } else if (i & 0x7fe00000) == 0x1ac00000 {
+        match count {
+            2 | 3 if b == 0 => 0u64
+            2 => a / b
+            3 => signed_div(sign(a, width), sign(b, width))
+            8 | 9 | 10 | 11 => shift(a, count & 3, (b & (width - 1).to_u64()).to_u32(), width)?
+            _ => fail .Unsupported
+        }
+    } else if (i & 0x3fe00410) == 0x3a400000 {
+        if condition(c, (i >> 12) & 15) {
+            let right = if (i & 0x800) != 0 { m.to_u64() } else { b }
+            let _ = add(mut c, a, right, i, width, op >= 2)
+        } else {
+            c.pstate = (c.pstate & ~NZCV) | ((i & 15).to_u64() << 28)
+        }
+        return
+    } else if (i & 0x1fe0fc00) == 0x1a000000 {
+        let carry = (c.pstate & 0x20000000) != 0
+        add(mut c, a, b, i, width, carry)
+    } else if (i & 0x7fff0000) == 0x5ac00000 {
+        reverse_or_count(a, count, width)?
+    } else { fail .Unsupported }
+    set_reg(mut c, d, value & bits)
+}
+
+priv fn integer(mut c: Cpu, i: u32) fails { Fault } {
+    match (i >> 25) & 15 {
+        8 | 9 => integer_imm(mut c, i)?
+        5 => integer_reg_dp(mut c, i)?
+        13 => integer_reg_misc(mut c, i)?
+        _ => fail .Unsupported
+    }
+}
