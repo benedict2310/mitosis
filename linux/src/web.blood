@@ -26,7 +26,7 @@ priv struct TilesAsk { id: u32, step: u32 }
 priv struct FilmAnswer { future: u32, frames: u32, lived: bool, health: i32, kills: i32 }
 
 @derive(std.Json)
-priv struct ReelAnswer { id: u32, back: u32, ms: u64, step: u32, winner: Option<u32>, films: Vec<FilmAnswer> }
+priv struct ReelAnswer { id: u32, back: u32, ms: u64, step: u32, winner: Option<u32>, nodes: u32, films: Vec<FilmAnswer> }
 
 @derive(std.Json)
 priv struct Said { text: str }
@@ -71,7 +71,7 @@ priv fn reel(id: u32) -> http.Response needs { Booth } {
             let e = f.ending
             films.push(FilmAnswer { future: e.future, frames: e.frames, lived: e.alive(), health: e.player.health, kills: e.player.kills })
         }
-        found = .Some(ReelAnswer { id, back: s.reel.back, ms: s.reel.ms, step: FILM_STEP, winner: s.reel.winner, films })
+        found = .Some(ReelAnswer { id, back: s.reel.back, ms: s.reel.ms, step: FILM_STEP, winner: s.reel.winner, nodes: s.reel.nodes, films })
     } })
     match found { .Some(r) => http.Response.json(200, r), .None => http.Response.json(404, Said { text: "those futures are gone" }) }
 }
@@ -130,8 +130,8 @@ layer Arcade(secret: str): http.App needs { Booth, std.sys.Clock } {
 }
 
 /// Serves the page and plays the game until the game fails, which returns the exit code.
-pub fn serve_doom(at: str, kernel: Vec<u8>, initrd: Vec<u8>) -> u8
-    needs { Kvm, std.sys.Host, std.sys.Random, std.tasks.Tasks } fails { std.os.Errno, std.sys.IoError, BadListen }
+pub fn serve_doom(at: str, kernel: Vec<u8>, initrd: Vec<u8>, key: [u8; 32], nodes: Vec<str>) -> u8
+    needs { Kvm, std.os.Libc, std.sys.Host, std.sys.Random, std.tasks.Tasks } fails { std.os.Errno, std.sys.IoError, BadListen }
 {
     let addr = try { std.sys.SocketAddr.parse(at)? } catch { _ => fail BadListen { why: "addresses look like 127.0.0.1:7160" } }
     if !at.starts_with("127.") && !at.starts_with("[::1]") { fail BadListen { why: "only this computer may open the game" } }
@@ -143,7 +143,7 @@ pub fn serve_doom(at: str, kernel: Vec<u8>, initrd: Vec<u8>) -> u8
     provide { Booth.Live() } {
         let stop = std.sync.Atomic.new<bool>(false)
         scope {
-            let game = fork { try { boot_and_play(kernel, initrd, stop)? } catch { e => {
+            let game = fork { try { boot_and_play(kernel, initrd, key, nodes, stop)? } catch { e => {
                 std.sys.Stdio.eprintln("linux: ${e.text()}")
                 stop.store(true, .Release)
             } } }
@@ -159,8 +159,8 @@ pub fn serve_doom(at: str, kernel: Vec<u8>, initrd: Vec<u8>) -> u8
     2
 }
 
-priv fn boot_and_play(kernel: [u8], initrd: [u8], stop: std.sync.Atomic<bool>)
-    needs { Booth, Kvm, std.sys.Clock, std.tasks.Tasks } fails { MachineError }
+priv fn boot_and_play(kernel: [u8], initrd: [u8], key: [u8; 32], nodes: Vec<str>, stop: std.sync.Atomic<bool>)
+    needs { Booth, Kvm, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { MachineError }
 {
     let log: Vec<u8> = []
     let first = Doom.boot(kernel, initrd, mut log)?
@@ -168,7 +168,9 @@ priv fn boot_and_play(kernel: [u8], initrd: [u8], stop: std.sync.Atomic<bool>)
     let start = try { first.play(0)?; first.play(0)?; first.freeze()? } catch { e => { first.stop(); fail e } }
     first.stop()
     defer { start.close() }
-    run_game(start, stop)?
+    let crew = Crew.new(key, nodes, start)?
+    crew.prepare()
+    run_game(start, crew, stop)?
 }
 
 pub struct BadListen { pub why: str }

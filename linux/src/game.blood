@@ -27,20 +27,29 @@ priv fn publish(d: Doom, played: u64) needs { Booth, Kvm } fails { MachineError 
 }
 
 /// Goes back, forks the futures there, and puts their films on show.
-priv fn fork_at(p: Past, start: Frozen, back: u32, count: u32)
-    needs { Booth, Kvm, std.sys.Clock, std.tasks.Tasks } fails { MachineError }
+priv fn fork_at(p: Past, start: Frozen, crew: Crew, back: u32, count: u32)
+    needs { Booth, Kvm, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { MachineError }
 {
     let game = p.replay(start, p.keys.len() - back.to_u64())?
     let moment = try { game.freeze()? } catch { e => { game.stop(); fail e } }
     game.stop()
     defer { moment.close() }
     let t = std.sys.Clock.now()
-    let films = futures_of(count).films(moment)?
+    let nodes = 0u32
+    let films: Vec<Film> = []
+    if !crew.is_empty() {
+        try { let (all, used) = crew.films(start, moment, futures_of(count))?; films = all; nodes = used } catch {
+            link.WireError.Refused { why } | link.WireError.Unreachable { why } => link.note("playing the futures here: $why")
+            link.WireError.Malformed | link.WireError.Unauthenticated => link.note("playing the futures here: a node answered nonsense")
+            e => fail e
+        }
+    }
+    if nodes == 0 { films = futures_of(count).films(moment)? }
     let ms = (std.sys.Clock.now() - t) / 1000000
     let endings: Vec<Ending> = []
     for f in films { endings.push(f.ending) }
     let winner = best(endings).map({ move e => e.future })
-    Booth.with({ mut s => s.reel = Reel { id: s.reel.id + 1, back, ms, films: films.clone(), winner } })
+    Booth.with({ mut s => s.reel = Reel { id: s.reel.id + 1, back, ms, films: films.clone(), winner, nodes } })
 }
 
 priv fn futures_of(count: u32) -> Futures { Futures { style: .Fighter, count, frames: 10 * RATE } }
@@ -65,13 +74,13 @@ priv fn Past.take(mut p: Past, start: Frozen, future: u32) -> Doom needs { Booth
     if d.player != ending.player { d.stop(); fail .Diverged }
     p.keys = keys
     p.players = players
-    Booth.with({ mut s => s.reel = Reel { id: s.reel.id, back: 0, ms: 0, films: [], winner: .None } })
+    Booth.with({ mut s => s.reel = Reel { id: s.reel.id, back: 0, ms: 0, films: [], winner: .None, nodes: 0 } })
     d
 }
 
 /// Runs the game at its own speed and does what the page asks, until `stop`.
-pub fn run_game(start: Frozen, stop: std.sync.Atomic<bool>)
-    needs { Booth, Kvm, std.sys.Clock, std.tasks.Tasks } fails { MachineError }
+pub fn run_game(start: Frozen, crew: Crew, stop: std.sync.Atomic<bool>)
+    needs { Booth, Kvm, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { MachineError }
 {
     let game = start.fork()?
     let past = Past { keys: [], players: [] }
@@ -90,7 +99,7 @@ pub fn run_game(start: Frozen, stop: std.sync.Atomic<bool>)
                 let error = ""
                 try {
                     match w {
-                        .Fork { back, count } => fork_at(past, start, std.num.min(back, past.keys.len().to_u32()), count)?
+                        .Fork { back, count } => fork_at(past, start, crew, std.num.min(back, past.keys.len().to_u32()), count)?
                         .Take { future } => { let next = past.take(start, future)?; game.stop(); game = next }
                         .Restart => { let next = start.fork()?; game.stop(); game = next; past = Past { keys: [], players: [] } }
                     }

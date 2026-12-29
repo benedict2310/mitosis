@@ -134,3 +134,10 @@ pub fn listen(at: str, open: bool) -> std.os.Fd needs { std.sys.Net } fails { Wi
     try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
     fd
 }
+
+/// Without a token everyone uses the same well-known key, and `listen` allows only this computer.
+pub fn read_key(role: Role, token_file: Option<str>) -> [u8; 32] needs { std.sys.Fs } fails { std.sys.IoError, WireError } {
+    let secret: Vec<u8> = match token_file { .Some(path) => std.sys.Fs.read(path)?, .None => return role_key(role, []) }
+    if secret.len() < 16 { fail refuse("a token file needs at least 16 bytes") }
+    role_key(role, secret[..])
+}

@@ -1,0 +1,86 @@
+namespace linux
+
+priv const LOOK: u64 = 1000000000
+priv const SEND: u64 = 20000000000
+
+/// The nodes that play futures for this game, and the start of the level they need for it.
+pub struct Crew { priv key: [u8; 32], priv nodes: Vec<str>, priv id: [u8; 32], priv start: Vec<u8> }
+
+pub fn Crew.new(key: [u8; 32], nodes: Vec<str>, start: Frozen) -> Crew needs { Kvm } fails { MachineError } {
+    let bytes = if nodes.len() == 0 { [] } else { start.pack()? }
+    Crew { key, nodes: nodes.clone(), id: std.hash.blake3(bytes[..]), start: bytes }
+}
+
+pub fn Crew.is_empty(c: Crew) -> bool { c.nodes.len() == 0 }
+
+/// Gives `node` the start of the level, unless it has it.
+priv fn Crew.equip(c: Crew, node: str) needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError } {
+    if link.call(c.key, node, HOLDS, c.id, LOOK)?[..].eq([1]) { return }
+    let at = 0u64
+    while at < c.start.len() {
+        let end = std.num.min(at + PART, c.start.len())
+        let body: Vec<u8> = Vec.with_capacity(48 + end - at)
+        body.push_bytes(c.id)
+        link.put_u64(mut body, c.start.len())
+        link.put_u64(mut body, at)
+        body.push_bytes(c.start[at..end])
+        let _ = link.call(c.key, node, BASE, body[..], SEND)?
+        at = end
+    }
+}
+
+/// Gives every node the start of the level. Without this the first fork has to wait for it.
+pub fn Crew.prepare(c: Crew) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = c.ready(.None)
+}
+
+/// The nodes that hold the start, and `moment` if there is one: its digest and its changes.
+priv fn Crew.ready(c: Crew, moment: Option<Vec<u8>>) -> Vec<str>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks }
+{
+    let good = std.tasks.par_map_dynamic(c.nodes[..], 1, { node: str =>
+        try {
+            c.equip(node)?
+            if moment is .Some(m) { let _ = link.call(c.key, node, MOMENT, m[..], SEND)? }
+            true
+        } catch { e => { link.note("$node cannot help: ${e.text()}"); false } }
+    })
+    let out: Vec<str> = []
+    for i in 0..c.nodes.len() { if good[i] { out.push(c.nodes[i].clone()) } }
+    out
+}
+
+/// Films every future of `moment`, and counts the nodes that filmed some.
+pub fn Crew.films(c: Crew, start: Frozen, moment: Frozen, f: Futures) -> (Vec<Film>, u32)
+    needs { Kvm, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { MachineError, link.WireError }
+{
+    let changes = moment.pack_since(start)?
+    let id = std.hash.blake3(changes[..])
+    let body: Vec<u8> = Vec.with_capacity(64 + changes.len())
+    body.push_bytes(c.id)
+    body.push_bytes(id)
+    body.push_bytes(changes[..])
+    let nodes = c.ready(.Some(body))
+    if nodes.len() == 0 { fail link.broken("no nodes are left") }
+    let done = link.spread<Vec<Film>>(c.key, nodes, f.count, FILM_SHARE, FILMS,
+        |at: u32, count: u32| -> Vec<u8> {
+            let ask: Vec<u8> = []
+            ask.push_bytes(id)
+            for v in [f.start + at, count, f.frames] { link.put_u32(mut ask, v) }
+            ask
+        },
+        |mut r: link.Fields, at: u32, count: u32| -> std.Result<Vec<Film>, link.WireError> {
+            try {
+                let some: Vec<Film> = []
+                for i in 0..count { some.push(read_film(mut r, f.start + at + i, f.frames)?) }
+                r.end()?
+                .Ok(some)
+            } catch { e => .Err(e) }
+        },
+        |_: str, _: Vec<Film>| -> () {})?
+    let films: Vec<Film> = []
+    for part in done.parts { for film in part { films.push(film.clone()) } }
+    let used = 0u32
+    for w in done.workers { if w.ran > 0 { used += 1 } }
+    (films, used)
+}

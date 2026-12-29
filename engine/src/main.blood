@@ -219,17 +219,10 @@ priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
     2
 }
 
-/// Without a token everyone uses the same well-known key, and `listen` allows only this computer.
-priv fn read_key(role: link.Role, token_file: Option<str>) -> [u8; 32] needs { std.sys.Fs } fails { std.sys.IoError, link.WireError } {
-    let secret: Vec<u8> = match token_file { .Some(path) => std.sys.Fs.read(path)?, .None => return link.role_key(role, []) }
-    if secret.len() < 16 { fail link.refuse("a token file needs at least 16 bytes") }
-    link.role_key(role, secret[..])
-}
-
 priv fn ask(node: str, token_file: Option<str>, kind: u8, body: [u8]) -> u8
     needs { std.os.Libc, std.sys.Host } fails { std.sys.IoError, link.WireError }
 {
-    let reply = link.call(read_key(.User, token_file)?, node, kind, body, COMMAND_TIMEOUT)?
+    let reply = link.call(link.read_key(.User, token_file)?, node, kind, body, COMMAND_TIMEOUT)?
     std.sys.Stdio.write_out(std.text.from_utf8_lossy(reply[..]))?
     0
 }
@@ -248,7 +241,7 @@ priv fn run(move args: Cli) -> u8
         .Swarm { kernel, app, before, after, pass, futures, start, spacing, hold, replay, times } =>
             run_swarm(SwarmArgs { kernel, app, before, after, pass, futures, start, spacing, hold, replay, times })?
         .Directory { listen: at, state, node_token_file } => {
-            let keys = link.Keys { peer: read_key(.Peer, node_token_file)?, user: .None }
+            let keys = link.Keys { peer: link.read_key(.Peer, node_token_file)?, user: .None }
             let held = lock_state(state)?
             defer { std.sys.close_quiet(move held) }
             let d = Directory.open(state, Uptime.now())?
@@ -260,8 +253,8 @@ priv fn run(move args: Cli) -> u8
         }
         .Node { listen: at, directory, advertise, node_token_file, user_token_file } => {
             let open = node_token_file is .None || user_token_file is .None
-            let keys = link.Keys { peer: read_key(.Peer, node_token_file)?, user: .Some(read_key(.User, user_token_file)?) }
-            if !open && keys.user == .Some(read_key(.User, node_token_file)?) { fail link.refuse("nodes and users need different tokens") }
+            let keys = link.Keys { peer: link.read_key(.Peer, node_token_file)?, user: .Some(link.read_key(.User, user_token_file)?) }
+            if !open && keys.user == .Some(link.read_key(.User, node_token_file)?) { fail link.refuse("nodes and users need different tokens") }
             // Machine bytes follow this program's own layout, so only an identical program may load them.
             let build = std.hash.blake3(std.sys.Fs.read("/proc/self/exe")?[..])
             let n = Node.new(std.bytes.load_u64_le(std.sys.Random.bytes(8)?[..], 0), build)
@@ -289,9 +282,9 @@ priv fn run(move args: Cli) -> u8
             ask(node, token_file, MOVE, body[..])?
         }
         .Fork { node, name, after, pass, futures, start, spacing, token_file } =>
-            fork_machine(read_key(.User, token_file)?, node, name, Swarm { start, count: futures, spacing, keys: "$after\r", pass })?
+            fork_machine(link.read_key(.User, token_file)?, node, name, Swarm { start, count: futures, spacing, keys: "$after\r", pass })?
         .Wall { node, listen: at, kernel, app, fixed, token_file } => {
-            let key = read_key(.User, token_file)?
+            let key = link.read_key(.User, token_file)?
             let images = Images { kernel: std.sys.Fs.read(kernel)?, buggy: std.sys.Fs.read(app)?, fixed: std.sys.Fs.read(fixed)? }
             let fd = link.listen(at, true)?
             defer { std.sys.Net.close_quiet(move fd) }

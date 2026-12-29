@@ -1,14 +1,27 @@
 namespace linux
 
 @derive(cli.Command)
-priv struct Args {
-    @cli.Command(help: "uncompressed x86-64 Linux kernel") kernel: str,
-    @cli.Command(help: "root file system with Doom, from scripts/build_doom.sh") initrd: str,
-    @cli.Command(default: "200", value_name: "N", help: "futures to fork") futures: u32,
-    @cli.Command(default: "70", value_name: "N", help: "frames before the death to fork from; 35 are one second") before: u32,
-    @cli.Command(default: "350", value_name: "N", help: "frames a future has to survive") frames: u32,
-    @cli.Command(value_name: "ADDR", help: "serve the playable game here instead, such as 127.0.0.1:7160") listen: Option<str>,
+priv enum Cli {
+    @cli.Command(root: true, help: "Boot Linux with Doom, and fork it to find futures that live")
+    Play {
+        @cli.Command(help: "uncompressed x86-64 Linux kernel") kernel: str,
+        @cli.Command(help: "root file system with Doom, from scripts/build_doom.sh") initrd: str,
+        @cli.Command(default: "200", value_name: "N", help: "futures to fork") futures: u32,
+        @cli.Command(default: "70", value_name: "N", help: "frames before the death to fork from; 35 are one second") before: u32,
+        @cli.Command(default: "350", value_name: "N", help: "frames a future has to survive") frames: u32,
+        @cli.Command(value_name: "ADDR", help: "serve the playable game here instead, such as 127.0.0.1:7160") listen: Option<str>,
+        @cli.Command(value_name: "ADDRS", help: "nodes that play the futures of --listen, such as 10.0.0.1:7170,10.0.0.2:7170") nodes: Option<str>,
+        @cli.Command(value_name: "FILE", help: "secret shared with those nodes") token_file: Option<str>,
+    },
+    @cli.Command(help: "Play futures for a game on another computer")
+    Node {
+        @cli.Command(value_name: "ADDR", help: "address to listen on") listen: str,
+        @cli.Command(value_name: "FILE", help: "secret shared with the game") token_file: Option<str>,
+    },
 }
+
+/// The options of a survival run.
+priv struct Args { priv kernel: str, priv initrd: str, priv futures: u32, priv before: u32, priv frames: u32 }
 
 /// Careless players to try until one dies, and how long each gets.
 priv const LIVES: u32 = 200
@@ -20,10 +33,8 @@ priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.s
 
 /// Lets careless players die, returns to shortly before one death, and looks for a way to live.
 priv fn run(a: Args) -> u8
-    needs { Kvm, std.sys.Host, std.sys.Random, std.tasks.Tasks } fails { MachineError, std.os.Errno, std.sys.IoError, BadListen }
+    needs { Kvm, std.sys.Host, std.tasks.Tasks } fails { MachineError, std.sys.IoError }
 {
-    open_kvm()?
-    if a.listen is .Some(at) { return serve_doom(at, std.sys.Fs.read(a.kernel)?, std.sys.Fs.read(a.initrd)?)? }
     let log: Vec<u8> = []
     let t = std.sys.Clock.now()
     let first = Doom.boot(std.sys.Fs.read(a.kernel)?[..], std.sys.Fs.read(a.initrd)?[..], mut log)?
@@ -72,13 +83,31 @@ priv fn run(a: Args) -> u8
 
 priv fn complain(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("linux: $message"); 2 }
 
+priv fn start(c: Cli) -> u8
+    needs { Kvm, std.os.Libc, std.sys.Host, std.sys.Random, std.tasks.Tasks }
+    fails { MachineError, std.os.Errno, std.sys.IoError, BadListen, link.WireError }
+{
+    open_kvm()?
+    match c {
+        .Play { kernel, initrd, futures, before, frames, listen, nodes, token_file } => {
+            let at = listen ?? return run(Args { kernel: kernel.clone(), initrd: initrd.clone(), futures, before, frames })?
+            let crew: Vec<str> = []
+            if nodes is .Some(list) { for one in list.split(",") { crew.push(one.clone()) } }
+            serve_doom(at, std.sys.Fs.read(kernel)?, std.sys.Fs.read(initrd)?, link.read_key(.Peer, token_file)?, crew)?
+        }
+        .Node { listen, token_file } => { serve_node(listen, token_file)?; 0 }
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { Kvm, std.sys.Random.Live, std.tasks.PoolTasks } {
-        let args: Args = try { cli.try_parse_env_as<Args>("linux", "")? } catch { u => return cli.report(u) }
-        try { run(args)? } catch {
+    provide { Kvm, std.os.Libc, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let args: Cli = try { cli.try_parse_env_as<Cli>("linux", "")? } catch { u => return cli.report(u) }
+        try { start(args)? } catch {
             std.sys.IoError { kind, path } => complain("$kind $path")
             std.os.Errno { code } => complain("system error $code")
             BadListen { why } => complain(why)
+            link.WireError.Refused { why } | link.WireError.Unreachable { why } => complain(why)
+            link.WireError.Malformed | link.WireError.Unauthenticated => complain("a node could not be understood")
             e => complain(e.text())
         }
     }
