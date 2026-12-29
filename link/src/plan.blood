@@ -86,10 +86,11 @@ pub fn Plan.next(mut p: Plan, now: u64) -> Option<Task> {
 }
 
 /// A share to run right here when `next` has none: one no node can take now, or the last one
-/// handed out once all are.
+/// handed out once all are. While nodes have work, those not yet handed out are left to them.
 pub fn Plan.spare(p: Plan) -> Option<u64> {
     if p.again.len() > 0 { return .Some(p.again[p.again.len() - 1]) }
-    if p.fresh < shares(p.count, p.size) || p.out.len() == 0 { return .None }
+    if p.fresh < shares(p.count, p.size) { return if p.out.len() == 0 { .Some(p.fresh) } else { .None } }
+    if p.out.len() == 0 { return .None }
     .Some(p.out[p.out.len() - 1].share)
 }
 
@@ -97,6 +98,7 @@ pub fn Plan.spare(p: Plan) -> Option<u64> {
 pub fn Plan.settle(mut p: Plan, share: u64) {
     p.out = p.out.filter({ o: Task => o.share != share })
     p.again = p.again.filter({ s: u64 => s != share })
+    if share == p.fresh { p.fresh += 1 }
     p.left -= 1
 }
 

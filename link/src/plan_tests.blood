@@ -93,8 +93,10 @@ test "a node that answers again starts with a clean slate" {
 }
 
 test "a share is run here only when no node can take one, and then is out of the way" {
+    let busy = Plan.new(["a"], 5000, SIZE)
+    assert hand_out(mut busy, 0).len() == 8
+    assert busy.spare() is .None
     let p = Plan.new(["a"], 500, SIZE)
-    assert p.spare() is .None
     let sent = hand_out(mut p, 0)
     assert sent.len() == 2
     let last = p.spare() ?? 99
@@ -105,4 +107,18 @@ test "a share is run here only when no node can take one, and then is out of the
     p.settle(sent[0].share)
     assert p.done()
     assert hand_out(mut p, 5000 * MS).len() == 0
+}
+
+test "with no nodes left, every share is run here once" {
+    let p = Plan.new(["a"], 3000, SIZE)
+    let now = 0u64
+    while !p.stuck() {
+        for t in hand_out(mut p, now) { let _ = p.failed(t, now) }
+        now += 5000 * MS
+    }
+    let ran: Vec<u64> = []
+    while p.spare() is .Some(share) { ran.push(share); p.settle(share) }
+    assert p.done()
+    ran.sort()
+    assert ran == [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
 }

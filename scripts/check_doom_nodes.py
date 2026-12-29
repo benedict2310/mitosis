@@ -120,8 +120,11 @@ with tempfile.NamedTemporaryFile("w") as token:
         second = fork()
         assert second["nodes"] in (2, 3), f"{second['nodes']} nodes helped"
         assert second["films"] == first["films"], "a lost node changed the futures"
+        rest(second)
         for node in nodes:
-            node.kill()
+            threading.Timer(first["ms"] / 2000, node.kill).start()
+        assert fork()["films"] == first["films"], "losing every node changed the futures"
+        for node in nodes:
             node.wait()
         third = fork()
         assert third["nodes"] == 0 and third["films"] == first["films"], "nodes and this computer disagree"
