@@ -83,6 +83,11 @@ try:
     while (refused := play()[0])["phase"] != "playing":
         time.sleep(0.02)
     assert refused["error"] == "no such living future"
+    # Playing on after the fork must not change where its futures start.
+    for _ in range(20):
+        play(0, True)
+        time.sleep(0.02)
+    assert state["dead"] or play()[0]["played"] > state["played"]
     send("take", {"future": best["future"]})
     after, picture = (settled(), play()[1])
     assert (after["health"], after["kills"], after["dead"]) == (best["health"], best["kills"], False)
@@ -90,8 +95,14 @@ try:
     play(FIRE, True)
     time.sleep(0.3)
     assert play()[0]["played"] > after["played"]
+    send("fork", {"back": 35, "count": COUNT})
+    left = [f["future"] for f in json.loads(send("reel", {"id": settled()["reel"]}))["films"] if f["lived"]]
     send("restart", {})
     assert settled()["played"] == 0
+    send("take", {"future": left[0] if left else 0})
+    while (refused := play()[0])["phase"] != "playing":
+        time.sleep(0.02)
+    assert refused["error"] == "no such living future" and refused["played"] == 0
     print("doom: ok")
 finally:
     game.kill()

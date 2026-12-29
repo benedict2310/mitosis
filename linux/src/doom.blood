@@ -43,8 +43,9 @@ pub fn Doom.boot(kernel: [u8], initrd: [u8], mut log: Vec<u8>) -> Doom needs { K
     let m = Machine.boot(kernel, initrd)?
     let desk = 0u64
     let player = try {
+        m.limit(PATIENCE_MS)
         while true {
-            let s = m.run(PATIENCE_MS)?
+            let s = m.run()?
             if s.port == SERIAL_PORT { log.push((s.value & 255).to_u8()) }
             if s.port == DESK_PORT { desk = s.value.to_u64() * PAGE }
             if s.port == FRAME_PORT { break }
@@ -71,7 +72,8 @@ priv fn look(m: Machine, desk: u64) -> Player needs { Kvm } fails { MachineError
 /// Plays one frame with `keys` held down.
 pub fn Doom.play(mut d: Doom, keys: u32) needs { Kvm } fails { MachineError } {
     d.m.put_u32(d.desk + 8, keys)?
-    while d.m.run(PATIENCE_MS)?.port != FRAME_PORT {}
+    d.m.limit(PATIENCE_MS)
+    while d.m.run()?.port != FRAME_PORT {}
     d.player = look(d.m, d.desk)?
 }
 
