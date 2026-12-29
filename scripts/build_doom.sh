@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 out=build/doom
 mkdir -p "$out"
 # Files are made where no other account can swap them, then moved into place without following links.
-work=$(mktemp -d)
+work=$(cd "$(mktemp -d)" && pwd)
 trap 'rm -rf "$work"' EXIT
 
 fetch() { # url sha256 file
@@ -32,9 +32,10 @@ mkdir -p "$root"
 unzip -qojd "$root" "$out/freedoom.zip" '*/freedoom1.wad'
 mv "$root/freedoom1.wad" "$root/doom1.wad"
 src=$work/doomgeneric/doomgeneric
-game=$(sed -n 's/^SRC_DOOM = //p' "$src/Makefile" | tr ' ' '\n' | grep '\.o$' | grep -v xlib | sed "s|^|$src/|; s|\.o$|.c|")
-gcc -O2 -w -static -DNORMALUNIX -DLINUX -D_DEFAULT_SOURCE -DCMAP256 -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 \
-    -I"$src" $game guest/doom/doom.c -o "$root/init" -lm
+game=$(sed -n 's/^SRC_DOOM = //p' "$src/Makefile" | tr ' ' '\n' | grep '\.o$' | grep -v xlib | sed 's|\.o$|.c|')
+adapter=$PWD/guest/doom/doom.c
+(cd "$src" && gcc -O2 -w -static -DNORMALUNIX -DLINUX -D_DEFAULT_SOURCE -DCMAP256 -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 \
+    -I. $game "$adapter" -o "$root/init" -lm)
 (cd "$root" && find . | sort | cpio -o -H newc -R 0:0 --quiet) > "$work/initrd"
 mv -fT "$work/initrd" "$out/initrd"
 mv -fT "$root/doom1.wad" "$out/doom1.wad"
