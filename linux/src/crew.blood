@@ -1,6 +1,8 @@
 namespace linux
 
 priv const LOOK: u64 = 1000000000
+/// How long a node may take to receive a moment. One that needs longer would hold up the fork.
+priv const HURRY: u64 = 2000000000
 priv const SEND: u64 = 20000000000
 
 /// The nodes that play futures for this game, and the start of the level they need for it.
@@ -69,7 +71,7 @@ priv fn Crew.ready(c: Crew, moment: Vec<u8>) -> Vec<str>
     let good = std.tasks.par_map_dynamic(c.nodes[..], 1, { node: str =>
         try {
             if !c.holds(node)? { fail link.refuse("it does not have the level yet") }
-            c.send(node, MOMENT, moment[..])?
+            let _ = link.call(c.key, node, MOMENT, moment[..], HURRY)?
             true
         } catch { e => { link.note("$node cannot help: ${e.text()}"); false } }
     })
@@ -78,7 +80,17 @@ priv fn Crew.ready(c: Crew, moment: Vec<u8>) -> Vec<str>
     out
 }
 
-/// Films every future of `moment`, and counts the nodes that filmed some.
+/// Films `count` of the futures here, from the one at `at` on. `None` when a machine failed.
+priv fn Futures.part(f: Futures, from: Frozen, at: u32, count: u32) -> Option<Vec<Film>>
+    needs { Kvm, std.sys.Stdio, std.tasks.Tasks }
+{
+    try { .Some(Futures { style: f.style, start: f.start + at, count, frames: f.frames }.films(from)?) } catch {
+        e => { link.note("this computer cannot help: ${e.text()}"); .None }
+    }
+}
+
+/// Films every future of `moment`, and counts the nodes that filmed some. This computer plays too
+/// while the nodes get ready, and again at the end, so that no slow node holds up the rest.
 pub fn Crew.films(c: Crew, start: Frozen, moment: Frozen, f: Futures) -> (Vec<Film>, u32)
     needs { Kvm, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { MachineError, link.WireError }
 {
@@ -88,27 +100,45 @@ pub fn Crew.films(c: Crew, start: Frozen, moment: Frozen, f: Futures) -> (Vec<Fi
     body.push_bytes(c.id)
     body.push_bytes(id)
     body.push_bytes(changes[..])
-    let nodes = c.ready(body)
-    if nodes.len() == 0 { fail link.broken("no nodes are left") }
-    let done = link.spread<Vec<Film>>(c.key, nodes, f.count, FILM_SHARE, FILMS,
-        |at: u32, count: u32| -> Vec<u8> {
-            let ask: Vec<u8> = []
-            ask.push_bytes(id)
-            for v in [f.start + at, count, f.frames] { link.put_u32(mut ask, v) }
-            ask
-        },
-        |mut r: link.Fields, at: u32, count: u32| -> std.Result<Vec<Film>, link.WireError> {
-            try {
-                let some: Vec<Film> = []
-                for i in 0..count { some.push(read_film(mut r, f.start + at + i, f.frames)?) }
-                r.end()?
-                .Ok(some)
-            } catch { e => .Err(e) }
-        },
-        |_: str, _: Vec<Film>| -> () {})?
+    // The nodes play `left` futures from the first on, and this computer the shares after them.
+    let left = f.count
+    let own: Vec<Vec<Film>> = []
+    let nodes: Vec<str> = []
+    let asked = std.sync.Atomic.new(false)
+    scope {
+        let asking = fork { let good = c.ready(body); asked.store(true, .Release); good }
+        while left > 0 && !asked.load(.Acquire) {
+            let at = (left - 1) / FILM_SHARE * FILM_SHARE
+            own.push(f.part(moment, at, left - at) ?? break)
+            left = at
+        }
+        nodes = asking.join_ok()
+    }
     let films: Vec<Film> = []
-    for part in done.parts { for film in part { films.push(film.clone()) } }
     let used = 0u32
-    for w in done.workers { if w.ran > 0 { used += 1 } }
+    if left > 0 && nodes.len() == 0 {
+        own.push(Futures { style: f.style, start: f.start, count: left, frames: f.frames }.films(moment)?)
+    } else if left > 0 {
+        let done = link.spread<Vec<Film>>(c.key, nodes, left, FILM_SHARE, FILMS,
+            |at: u32, count: u32| -> Vec<u8> {
+                let ask: Vec<u8> = []
+                ask.push_bytes(id)
+                for v in [f.start + at, count, f.frames] { link.put_u32(mut ask, v) }
+                ask
+            },
+            |mut r: link.Fields, at: u32, count: u32| -> std.Result<Vec<Film>, link.WireError> {
+                try {
+                    let some: Vec<Film> = []
+                    for i in 0..count { some.push(read_film(mut r, f.start + at + i, f.frames)?) }
+                    r.end()?
+                    .Ok(some)
+                } catch { e => .Err(e) }
+            },
+            |_: str, _: Vec<Film>| -> () {},
+            |at: u32, count: u32| -> Option<Vec<Film>> { f.part(moment, at, count) })?
+        for part in done.parts { for film in part { films.push(film.clone()) } }
+        for w in done.workers { if w.ran > 0 { used += 1 } }
+    }
+    for i in 0..own.len() { for film in own[own.len() - 1 - i] { films.push(film.clone()) } }
     (films, used)
 }

@@ -91,3 +91,18 @@ test "a node that answers again starts with a clean slate" {
     }
     assert !p.stuck()
 }
+
+test "a share is run here only when no node can take one, and then is out of the way" {
+    let p = Plan.new(["a"], 500, SIZE)
+    assert p.spare() is .None
+    let sent = hand_out(mut p, 0)
+    assert sent.len() == 2
+    let last = p.spare() ?? 99
+    assert last == sent[1].share
+    p.settle(last)
+    let _ = p.failed(sent[0], 0)
+    assert (p.spare() ?? 99) == sent[0].share
+    p.settle(sent[0].share)
+    assert p.done()
+    assert hand_out(mut p, 5000 * MS).len() == 0
+}

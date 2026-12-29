@@ -85,13 +85,27 @@ pub fn Plan.next(mut p: Plan, now: u64) -> Option<Task> {
     .Some(Task { share, node })
 }
 
+/// A share to run right here when `next` has none: one no node can take now, or the last one
+/// handed out once all are.
+pub fn Plan.spare(p: Plan) -> Option<u64> {
+    if p.again.len() > 0 { return .Some(p.again[p.again.len() - 1]) }
+    if p.fresh < shares(p.count, p.size) || p.out.len() == 0 { return .None }
+    .Some(p.out[p.out.len() - 1].share)
+}
+
+/// Takes in a share that was run right here.
+pub fn Plan.settle(mut p: Plan, share: u64) {
+    p.out = p.out.filter({ o: Task => o.share != share })
+    p.again = p.again.filter({ s: u64 => s != share })
+    p.left -= 1
+}
+
 /// Takes in a result. The same share may still be out to another node, which no longer matters.
 pub fn Plan.landed(mut p: Plan, t: Task) {
     let (_, count) = p.range(t.share)
     p.workers[t.node].ran += count
     p.workers[t.node].strikes = 0
-    p.out = p.out.filter({ o: Task => o.share != t.share })
-    p.left -= 1
+    p.settle(t.share)
 }
 
 /// Takes in a failure. True when that makes the node one to give up.

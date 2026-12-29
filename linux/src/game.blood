@@ -45,7 +45,7 @@ priv fn fork_at(p: Past, start: Frozen, crew: Crew, back: u32, count: u32)
             e => fail e
         }
     }
-    if nodes == 0 { films = futures_of(count).films(moment)? }
+    if films.len() == 0 { films = futures_of(count).films(moment)? }
     let ms = (std.sys.Clock.now() - t) / 1000000
     let endings: Vec<Ending> = []
     for f in films { endings.push(f.ending) }

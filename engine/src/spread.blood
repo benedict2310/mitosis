@@ -58,7 +58,8 @@ pub fn spread(key: [u8; 32], o: Origin, s: Swarm) -> Spread
         |mut f: link.Fields, at: u32, count: u32| -> std.Result<Vec<Outcome>, link.WireError> {
             try { .Ok(read_outcomes(mut f, s.start + at, count)?) } catch { e => .Err(e) }
         },
-        |node: str, some: Vec<Outcome>| -> () { Watcher.landed(node, some) })?
+        |node: str, some: Vec<Outcome>| -> () { Watcher.landed(node, some) },
+        |_: u32, _: u32| -> Option<Vec<Outcome>> { .None })?
     let outcomes: Vec<Outcome> = []
     for part in done.parts { for one in part { outcomes.push(one) } }
     Spread { outcomes, workers: done.workers.clone() }

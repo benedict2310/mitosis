@@ -15,9 +15,10 @@ import urllib.request
 COUNT, FORWARD, LEFT = 400, 1, 4
 PORTS = (7171, 7172, 7173)
 SLOW = 7175
-# Bytes a second. The whole start would take 25 minutes at UP, so only its first parts go that slowly.
+# Bytes a second. The whole start would take 25 minutes at UP, so only its first parts go that slowly. So does the
+# first moment, but no later one, so that the node also gets to answer slowly.
 UP, DOWN, SLOW_PARTS = 62_500, 500_000, 3
-FRAME_HEAD, BASE, MOMENT = 68, 2, 3
+FRAME_HEAD, BASE, MOMENT, FILMS = 68, 2, 3, 4
 
 
 def carry(source, to, rate=None, lock=None):
@@ -37,12 +38,12 @@ def carry(source, to, rate=None, lock=None):
 def carry_request(source, to, lock, parts):
     head = source.recv(FRAME_HEAD + 1, socket.MSG_PEEK | socket.MSG_WAITALL)
     kind = head[FRAME_HEAD] if len(head) > FRAME_HEAD else 0
-    parts.extend([kind] * (kind == BASE))
-    carry(source, to, UP if kind == MOMENT or kind == BASE and len(parts) <= SLOW_PARTS else None, lock)
+    parts.append(kind)
+    carry(source, to, UP if kind == BASE and parts.count(BASE) <= SLOW_PARTS or kind == MOMENT and parts.count(MOMENT) == 1 else None, lock)
 
 
-def slow_link(port):
-    door, up, down, parts = socket.create_server(("127.0.0.1", SLOW), backlog=64), threading.Lock(), threading.Lock(), []
+def slow_link(port, parts):
+    door, up, down = socket.create_server(("127.0.0.1", SLOW), backlog=64), threading.Lock(), threading.Lock()
     while True:
         game_side = door.accept()[0]
         node_side = socket.socket()
@@ -95,6 +96,10 @@ with tempfile.NamedTemporaryFile("w") as token:
             print(f"{count} futures on {reel['nodes']} nodes in {reel['ms']} ms, {sum(f['lived'] for f in reel['films'])} lived", flush=True)
             return reel
 
+        def rest(reel):
+            """Waits for nodes still playing shares, up to 8 each, that were finished elsewhere. They cannot help before."""
+            time.sleep(1 + reel["ms"] / 1500)
+
         def fork_on(nodes, count=COUNT):
             """Forks until as many nodes have the level and help."""
             until = time.time() + 150
@@ -110,8 +115,7 @@ with tempfile.NamedTemporaryFile("w") as token:
 
         first = fork_on(3)
         assert [f["future"] for f in first["films"]] == list(range(COUNT))
-        # A node may still be playing up to 8 shares that another node finished first, and cannot help until it is done.
-        time.sleep(1 + first["ms"] / 1500)
+        rest(first)
         threading.Timer(first["ms"] / 2000, nodes[1].kill).start()
         second = fork()
         assert second["nodes"] in (2, 3), f"{second['nodes']} nodes helped"
@@ -129,18 +133,31 @@ with tempfile.NamedTemporaryFile("w") as token:
         for _ in range(80):
             play(0, True)
         play()
-        fork_on(1)
+        shared = fork_on(1)
+        url, secret = mine
         for _ in range(3):
-            time.sleep(1)
-            url, secret = mine
-            assert fork()["nodes"] == 1, "another game took the node away"
+            rest(shared)
+            shared = fork()
+            assert shared["nodes"] == 1, "another game took the node away"
         games[-1].kill()
         nodes[-1].kill()
         nodes[-1].wait()
         nodes.append(subprocess.Popen([sys.argv[1], "node", "--listen", f"127.0.0.1:{SLOW + 1}", *key]))
-        threading.Thread(target=slow_link, args=(SLOW + 1,), daemon=True).start()
+        seen = []
+        threading.Thread(target=slow_link, args=(SLOW + 1, seen), daemon=True).start()
         assert fork(40)["nodes"] == 0, "a fork waited for a slow node to get the level"
-        slow = fork_on(1, 40)
+        until = time.time() + 150
+        while MOMENT not in seen:
+            assert time.time() < until, "the slow node never got the level"
+            time.sleep(1)
+            slow = fork(40)
+        assert slow["ms"] < 10_000, "a node that takes a moment slowly held up the fork"
+        assert slow["films"] == first["films"][:40], "a node on a slow link changed the futures"
+        while FILMS not in seen:
+            assert time.time() < until, "the slow node never got to play"
+            time.sleep(1)
+            slow = fork(40)
+        assert slow["ms"] < 10_000, "a node that answers slowly held up the fork"
         assert slow["films"] == first["films"][:40], "a node on a slow link changed the futures"
         if slow["winner"] is not None:
             send("take", {"future": slow["winner"]})

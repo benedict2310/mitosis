@@ -64,9 +64,11 @@ priv fn Flight.go_on(mut f: Flight, key: [u8; 32], kind: u8, share: [u8], end: u
 /// Runs `count` futures on all of `nodes`, `size` to a share. `ask` writes the request for the
 /// futures from the first number on, as many as the second. `read` reads what came back, and
 /// `landed` follows along. Each node has a few shares queued, so faster nodes do more. A share
-/// whose node fails, or is the last one still busy, goes to another.
+/// whose node fails, or is the last one still busy, goes to another. Once all are out, `help` may
+/// run some of them right here, so that nobody waits for a slow node, until it answers `None`.
 pub fn spread<T>(key: [u8; 32], nodes: Vec<str>, count: u32, size: u32, kind: u8,
-    ask: |u32, u32| -> Vec<u8>, read: |mut Fields, u32, u32| -> std.Result<T, WireError>, landed: |str, T| -> ()) -> Spread<T>
+    ask: |u32, u32| -> Vec<u8>, read: |mut Fields, u32, u32| -> std.Result<T, WireError>, landed: |str, T| -> (),
+    help: |u32, u32| -> Option<T>) -> Spread<T>
     needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { WireError }
 {
     let p = Plan.new(nodes, count, size)
@@ -75,6 +77,7 @@ pub fn spread<T>(key: [u8; 32], nodes: Vec<str>, count: u32, size: u32, kind: u8
     let flights: Vec<Flight> = Vec.new()
     defer { call_off(move flights) }
     let parts: Vec<(u64, T)> = []
+    let helping = true
     while !p.done() {
         while p.next(std.sys.Clock.now()) is .Some(task) {
             try { flights.push(take_off(p.workers[task.node].at, task)?) } catch { e => p.fault(task, e) }
@@ -104,11 +107,19 @@ pub fn spread<T>(key: [u8; 32], nodes: Vec<str>, count: u32, size: u32, kind: u8
                 parts.push((task.share, part))
                 p.landed(task)
                 // Another node may have the same share. Closing its connection calls it off.
-                let k = 0u64
-                while k < flights.len() { if flights[k].task.share == task.share { close_at(mut flights, k) } else { k += 1 } }
+                close_share(mut flights, task.share)
                 i = 0
             } else { i += 1; continue }
             moved = true
+        }
+        if !moved && helping && p.spare() is .Some(share) {
+            let (at, some) = p.range(share)
+            if help(at, some) is .Some(part) {
+                parts.push((share, part))
+                p.settle(share)
+                close_share(mut flights, share)
+                moved = true
+            } else { helping = false }
         }
         if !moved { std.sys.Clock.sleep(std.time.nanos(500000)) }
     }
@@ -124,6 +135,11 @@ priv fn Plan.fault(mut p: Plan, task: Task, e: WireError) needs { std.sys.Clock,
 
 priv fn close_at(mut flights: Vec<Flight>, i: u64) needs { std.sys.Net } {
     if flights.try_remove(i) is .Some(f) { match f { Flight { fd, .. } => std.sys.Net.close_quiet(move fd) } }
+}
+
+priv fn close_share(mut flights: Vec<Flight>, share: u64) needs { std.sys.Net } {
+    let i = 0u64
+    while i < flights.len() { if flights[i].task.share == share { close_at(mut flights, i) } else { i += 1 } }
 }
 
 priv fn call_off(move flights: Vec<Flight>) needs { std.sys.Net } {
