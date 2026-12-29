@@ -156,7 +156,7 @@ layer Pages(key: [u8; 32], secret: str, images: Images): http.App needs { Desk, 
             return http.Response.bytes(200, std.bytes.of_str(WALL_PAGE))
                 .with_content_type("text/html; charset=utf-8")
                 .with_header("Cache-Control", "no-store")
-                .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'")
+                .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         }
         let given = req.bearer() ?? ""
         if !std.crypto.ct_eq(std.hash.blake3(given), std.hash.blake3(secret)) { return http.Response.json(401, Said { text: "open the address that mitosis printed" }) }

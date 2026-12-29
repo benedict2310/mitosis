@@ -37,10 +37,12 @@ struct vm {
     struct timespec end; /* when `linux_run` gives up */
 };
 
+#define MSR_MISC_ENABLE 0x1a0
+
 /* Registers a guest kernel sets once and expects to keep. */
 static const uint32_t MSRS[] = {
     0x174,      0x175,      0x176,      0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084,
-    0xc0000102, 0x10,       0x4b564d00, 0x4b564d01, 0x1a0,      0x6e0,      0x277,      0x3b,
+    0xc0000102, 0x10,       0x4b564d00, 0x4b564d01, MSR_MISC_ENABLE,      0x6e0,      0x277,      0x3b,
 };
 #define MSR_COUNT (sizeof MSRS / sizeof *MSRS)
 
@@ -195,7 +197,18 @@ uint32_t linux_start(uint64_t h, uint64_t entry, uint64_t info, uint64_t stack, 
     s.cr0 |= 0x80000001u; /* paging, protection */
     s.efer |= 0x500;      /* long mode */
     struct kvm_regs r = {.rip = entry, .rsi = info, .rsp = stack, .rflags = 2};
-    return ioctl(v->cpu, KVM_SET_SREGS, &s) == 0 && ioctl(v->cpu, KVM_SET_REGS, &r) == 0;
+    /*
+     * Firmware turns fast string copies on. When they are off, Linux ignores one of the two processor
+     * features for them, and on processors with both its memmove then overwrites memory.
+     */
+    struct {
+        struct kvm_msrs head;
+        struct kvm_msr_entry misc;
+    } m = {.head.nmsrs = 1, .misc.index = MSR_MISC_ENABLE};
+    if (ioctl(v->cpu, KVM_GET_MSRS, &m) != 1) return 0;
+    m.misc.data |= 1;
+    return ioctl(v->cpu, KVM_SET_MSRS, &m) == 1 && ioctl(v->cpu, KVM_SET_SREGS, &s) == 0 &&
+           ioctl(v->cpu, KVM_SET_REGS, &r) == 0;
 }
 
 /* Interrupts this thread at `end`, at once if that has passed, or never if it is zero. */

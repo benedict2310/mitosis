@@ -5,8 +5,8 @@ set -eu
 cd "$(dirname "$0")/.."
 out=build/doom
 mkdir -p "$out"
-# Files are made in a new private directory and moved into place, so that no link in $out is written through.
-work=$(mktemp -d "$out/work.XXXXXX")
+# Files are made where no other account can swap them, then moved into place without following links.
+work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 fetch() { # url sha256 file
