@@ -61,14 +61,18 @@ priv fn home_of(machine: str) -> str needs { Desk } fails { WireError } {
     home ?? fail refuse("no node runs $machine")
 }
 
-/// Reads one line of a node's status, such as `shop idle, ownership 2, clock 184695`.
+/// Every state that `Node.status` writes, but for "gone".
+priv const STATES: [str; 6] = ["idle", "busy", "stopped", "paused", "ready", "waiting for the directory"]
+
+/// Reads one line of a node's status, such as `shop idle, ownership 2, clock 184695`. A name may
+/// have spaces, so the state is looked for at the end.
 fn seen_in(line: str) -> Option<Seen> {
-    let gap = line.find(" ") ?? return .None
-    let end = line.find(", ownership ") ?? return .None
-    if end <= gap { return .None }
-    let state = line[gap + 1..end].clone()
-    if state == "gone" { return .None }
-    .Some(Seen { name: line[0..gap].clone(), state })
+    let end = line.rfind(", ownership ") ?? return .None
+    let head = line[0..end]
+    for state in STATES {
+        if head.ends_with(" $state") { return .Some(Seen { name: head[0..end - state.len() - 1].clone(), state: state.clone() }) }
+    }
+    .None
 }
 
 priv fn look_at(key: [u8; 32], at: str) -> NodeView needs { std.os.Libc, std.sys.Clock, std.sys.Net } {
