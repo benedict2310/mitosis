@@ -49,3 +49,36 @@ test "a machine's memory can be written and read, but not past its end" {
         assert held
     }
 }
+
+priv fn holds(c: Checkpoint, at: u64, value: u8) -> bool needs { Kvm } fails { MachineError } {
+    let m = c.fork()?
+    defer { m.stop() }
+    let out: [u8; 1] = [0; 1]
+    m.read(at, mut out)?
+    out[0] == value
+}
+
+test "a later moment is packed as its changed pages, including one that became empty" {
+    provide { Kvm } {
+        if Kvm.open() != 0 { return }
+        let m = Machine.empty()?
+        defer { m.stop() }
+        for page in 0..50u64 { m.write(page * PAGE, [1])? }
+        let first = m.freeze()?
+        defer { first.close() }
+        m.write(3 * PAGE, [0])?
+        m.write(9 * PAGE, [2])?
+        let later = m.freeze()?
+        defer { later.close() }
+        let base = first.fork()?
+        defer { base.stop() }
+        let bytes: Vec<u8> = []
+        later.pack(base, mut bytes)?
+        assert bytes.len() == Kvm.state_size() + 2 * (PAGE + 8)
+        let copy = unpack(bytes[..], base)?
+        defer { copy.close() }
+        assert holds(copy, 3 * PAGE, 0)? && holds(copy, 9 * PAGE, 2)? && holds(copy, 10 * PAGE, 1)?
+        let refused = try { let c = unpack(bytes[0..bytes.len() - 1], base)?; c.close(); false } catch { e => e == .BadImage }
+        assert refused
+    }
+}

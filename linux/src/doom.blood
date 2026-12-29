@@ -96,23 +96,46 @@ pub fn Frozen.fork(f: Frozen) -> Doom needs { Kvm } fails { MachineError } {
     Doom { m: f.c.fork()?, desk: f.desk, player: f.player }
 }
 
+/// The whole game as bytes.
 pub fn Frozen.pack(f: Frozen) -> Vec<u8> needs { Kvm } fails { MachineError } {
+    let empty = Machine.empty()?
+    defer { empty.stop() }
+    f.pack_against(empty)?
+}
+
+/// Only what differs from `base`, which is little when `f` is a later moment of the same game.
+pub fn Frozen.pack_since(f: Frozen, base: Frozen) -> Vec<u8> needs { Kvm } fails { MachineError } {
+    let m = base.c.fork()?
+    defer { m.stop() }
+    f.pack_against(m)?
+}
+
+priv fn Frozen.pack_against(f: Frozen, base: Machine) -> Vec<u8> needs { Kvm } fails { MachineError } {
     let out: Vec<u8> = Vec.filled(8, 0)
     std.bytes.store_u64_le_slice(mut out[..], 0, f.desk)
-    f.c.pack(mut out)?
+    f.c.pack(base, mut out)?
     out
 }
 
 /// Rebuilds a game that `pack` wrote, perhaps on another computer.
 pub fn unpack_game(bytes: [u8]) -> Frozen needs { Kvm } fails { MachineError } {
+    let empty = Machine.empty()?
+    defer { empty.stop() }
+    unpack_onto(bytes, empty)?
+}
+
+/// Rebuilds a game that `pack_since` wrote against a game equal to `f`.
+pub fn Frozen.unpack_since(f: Frozen, bytes: [u8]) -> Frozen needs { Kvm } fails { MachineError } {
+    let m = f.c.fork()?
+    defer { m.stop() }
+    unpack_onto(bytes, m)?
+}
+
+priv fn unpack_onto(bytes: [u8], base: Machine) -> Frozen needs { Kvm } fails { MachineError } {
     if bytes.len() < 8 { fail .BadImage }
     let desk = std.bytes.load_u64_le(bytes, 0)
-    let c = unpack(bytes[8..bytes.len()])?
-    let player = try {
-        let m = c.fork()?
-        defer { m.stop() }
-        look(m, desk)?
-    } catch { e => { c.close(); fail e } }
+    let c = unpack(bytes[8..bytes.len()], base)?
+    let player = try { look(base, desk)? } catch { e => { c.close(); fail e } }
     Frozen { c, desk, player }
 }
 

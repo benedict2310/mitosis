@@ -57,15 +57,16 @@ priv fn run(a: Args) -> u8
     let b = best(ends) ?? return 1
     let same = match futures.try_one(moment, b.future) { .Ok(again) => again == b, .Err(e) => fail e }
     say("future ${b.future} lived with ${b.player.health} health and ${b.player.kills - moment.player.kills} more kills; played again it ended ${if same { "the same" } else { "differently" }}")?
+    let whole = start.pack()?
+    let base = unpack_game(whole[..])?
+    defer { base.close() }
+    let changes = moment.pack_since(start)?
     t = std.sys.Clock.now()
-    let bytes = moment.pack()?
-    let packed = since(t)
-    t = std.sys.Clock.now()
-    let copy = unpack_game(bytes[..])?
+    let copy = base.unpack_since(changes[..])?
     defer { copy.close() }
-    let unpacked = since(t)
+    let took = since(t)
     let moved = match futures.try_one(copy, b.future) { .Ok(again) => again == b, .Err(e) => fail e }
-    say("packed ${bytes.len() / 1000000} MB in $packed ms and rebuilt it in $unpacked ms; there it ended ${if moved { "the same" } else { "differently" }}")?
+    say("rebuilt from ${whole.len() / 1000000} MB once and then ${changes.len() / 1000} kB, in $took ms, it ended ${if moved { "the same" } else { "differently" }}")?
     if same && moved { 0 } else { 2 }
 }
 
