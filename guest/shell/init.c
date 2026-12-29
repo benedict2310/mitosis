@@ -93,6 +93,7 @@ static void run(struct desk *desk, char *text) {
         char path[32];
         snprintf(path, sizeof path, "/proc/self/fd/%d", output[1]);
         int out = open(path, O_WRONLY);
+        if (out < 0) out = output[1]; /* a command has unmounted /proc */
         dup2(out, 1);
         dup2(out, 2);
         if (out > 2) close(out);

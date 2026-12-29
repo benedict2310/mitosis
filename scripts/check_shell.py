@@ -69,6 +69,9 @@ def main():
             print(f"{command!r}: expected {expected!r}, got {end[-300:]!r}")
     if not re.search(r"^8 of 12 commands worked", done.stdout, flags=re.M):
         bad = True
+    if "0 exit 0: hi" not in run(linux, "umount /proc", ["echo hi"]).stdout:
+        bad = True
+        print("a machine without /proc lost its output")
     if run(linux, "exit 4", ["true"]).returncode != 1 or run(linux, "true", ["false"]).returncode != 1:
         bad = True
         print("a failed setup, or no command that worked, has to exit with 1")
