@@ -70,6 +70,24 @@ pub fn put_outcomes(mut out: Vec<u8>, outcomes: Vec<Outcome>) {
     for o in outcomes { out.push(o.verdict.code()); put_u64(mut out, o.clock) }
 }
 
+priv fn Moment.put(m: Moment, mut out: Vec<u8>) {
+    for v in [m.from, m.arrives, m.end, m.fault, m.fault_pc, m.clock, m.pc] { put_u64(mut out, v) }
+    put_u32(mut out, m.level)
+    out.push(m.verdict.code())
+}
+
+pub fn Fields.moment(mut f: Fields) -> Moment fails { WireError } {
+    let from = f.u64()?
+    let arrives = f.u64()?
+    let end = f.u64()?
+    let fault = f.u64()?
+    let fault_pc = f.u64()?
+    let clock = f.u64()?
+    let pc = f.u64()?
+    let level = f.u32()?
+    Moment { from, arrives, end, fault, fault_pc, clock, pc, level, verdict: verdict_of(f.u8()?)? }
+}
+
 /// Reads the outcomes of `count` futures from `start` on.
 pub fn Fields.outcomes(mut f: Fields, start: u32, count: u32) -> Vec<Outcome> fails { WireError } {
     let out: Vec<Outcome> = []
@@ -170,6 +188,22 @@ pub fn Node.replay(n: Node, s: Share) -> Vec<u8> needs { Guest } fails { WireErr
     give_back(move c)
     let out: Vec<u8> = []
     out.push_bytes(digest ?? fail refuse("the future could not run"))
+    out.push_bytes(text[..])
+    out
+}
+
+/// Replays one future up to guest time `until`: a digest, the moment it stopped, and its output.
+pub fn Node.inspect(mut n: Node, s: Share, until: u64) -> Vec<u8> needs { Guest } fails { WireError } {
+    let c = n.lend(s.image)?
+    let text: Vec<u8> = []
+    let scene: Option<(Moment, [u8; 32])> = try { .Some(s.swarm.inspect(c, s.swarm.start, until, mut text)?) } catch {
+        EngineError.NoMemory | EngineError.BadImage | EngineError.InputRefused => .None
+    }
+    give_back(move c)
+    let (moment, digest) = scene ?? fail refuse("the future could not run")
+    let out: Vec<u8> = []
+    out.push_bytes(digest)
+    moment.put(mut out)
     out.push_bytes(text[..])
     out
 }

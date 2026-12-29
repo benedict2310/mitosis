@@ -1,0 +1,130 @@
+namespace mitosis
+
+/// The futures of one finished share. `codes` has a letter for each: `p` for passed, `x` for not.
+@derive(std.Json)
+pub struct Batch { pub start: u32, pub node: str, pub codes: str }
+
+@derive(std.Json)
+pub struct Seen { pub name: str, pub state: str }
+
+@derive(std.Json)
+pub struct NodeView { pub at: str, pub up: bool, pub machines: Vec<Seen> }
+
+priv struct Run {
+    priv id: u64
+    priv machine: str
+    priv start: u32
+    priv count: u32
+    priv active: bool
+    priv begin: u64
+    priv ms: u64
+    priv error: str
+    priv origin: Option<Origin>
+    priv batches: Vec<Batch>
+    /// What the machine had printed when it was frozen.
+    priv console: str
+}
+
+priv struct Wall { priv nodes: Vec<NodeView>, priv run: Run, priv wanted: bool }
+
+/// Everything the page shows. Shared by the threads that serve it, run swarms and watch nodes.
+shareable service Desk { fn with(f: |mut Wall| -> ()); }
+
+priv fn new_wall(node: str) -> std.sync.Shared<std.sync.Mutex<Wall>> { std.sync.Shared.new_mutex<Wall>(Wall.new([node.clone()])) }
+
+layer Desk.Live(node: str): Desk {
+    let wall: std.sync.Shared<std.sync.Mutex<Wall>> = new_wall(node)
+    fn with(f: |mut Wall| -> ()) { std.sync.Shared.with_mutex(wall, f) }
+}
+
+priv fn Wall.new(nodes: Vec<str>) -> Wall {
+    let views: Vec<NodeView> = []
+    for at in nodes { views.push(NodeView { at: at.clone(), up: false, machines: [] }) }
+    Wall { nodes: views, wanted: false, run: Run { id: 0, machine: "", start: 0, count: 0, active: false, begin: 0, ms: 0, error: "", origin: .None, batches: [], console: "" } }
+}
+
+fn swarm_for(start: u32, count: u32) -> Swarm { Swarm { start, count, spacing: 7919, keys: "p\r", pass: " ok\n" } }
+
+/// Live nodes first, so that a request seldom waits for a dead one.
+priv fn addresses() -> Vec<str> needs { Desk } {
+    let up: Vec<str> = []
+    let down: Vec<str> = []
+    Desk.with({ mut w => for n in w.nodes { if n.up { up.push(n.at.clone()) } else { down.push(n.at.clone()) } } })
+    for at in down { up.push(at.clone()) }
+    up
+}
+
+/// The node that runs `machine`.
+priv fn home_of(machine: str) -> str needs { Desk } fails { WireError } {
+    let home: Option<str> = .None
+    Desk.with({ mut w => for n in w.nodes { if n.up && n.machines.any({ m: Seen => m.name == machine }) { home = .Some(n.at.clone()) } } })
+    home ?? fail refuse("no node runs $machine")
+}
+
+/// Reads one line of a node's status, such as `shop idle, ownership 2, clock 184695`.
+fn seen_in(line: str) -> Option<Seen> {
+    let gap = line.find(" ") ?? return .None
+    let end = line.find(", ownership ") ?? return .None
+    if end <= gap { return .None }
+    let state = line[gap + 1..end].clone()
+    if state == "gone" { return .None }
+    .Some(Seen { name: line[0..gap].clone(), state })
+}
+
+priv fn look_at(key: [u8; 32], at: str) -> NodeView needs { std.os.Libc, std.sys.Clock, std.sys.Net } {
+    try {
+        let text = std.text.from_utf8_lossy(call(key, at, STATUS, [], LOOK_TIMEOUT)?[..])
+        let machines: Vec<Seen> = []
+        for line in text.split("\n") { if seen_in(line) is .Some(m) { machines.push(m) } }
+        NodeView { at: at.clone(), up: true, machines }
+    } catch {
+        WireError.Malformed | WireError.Unauthenticated | WireError.Unreachable { .. } | WireError.Refused { .. } =>
+            NodeView { at: at.clone(), up: false, machines: [] }
+    }
+}
+
+/// Looks at every node once.
+fn look_around(key: [u8; 32]) needs { Desk, std.os.Libc, std.sys.Clock, std.sys.Net } {
+    let known: Vec<str> = []
+    for at in addresses() {
+        try { known = nodes_from(key, at)?; break } catch {
+            WireError.Malformed | WireError.Unauthenticated | WireError.Unreachable { .. } | WireError.Refused { .. } => continue
+        }
+    }
+    for at in addresses() { if !known.any({ k: str => k == at }) { known.push(at.clone()) } }
+    known.sort()
+    let views: Vec<NodeView> = []
+    for at in known { views.push(look_at(key, at)) }
+    Desk.with({ mut w => w.nodes = views.clone() })
+}
+
+layer Watcher.OnWall: Watcher needs { Desk } {
+    fn landed(node: str, outcomes: Vec<Outcome>) {
+        let codes = ""
+        for o in outcomes { codes.push(if o.verdict == .Passed { "p" } else { "x" }) }
+        Desk.with({ mut w => w.run.batches.push(Batch { start: outcomes[0].future, node: node.clone(), codes: codes.clone() }) })
+    }
+}
+
+priv fn run_wanted(key: [u8; 32], machine: str, s: Swarm)
+    needs { Desk, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { WireError }
+{
+    let home = home_of(machine)?
+    let name: Vec<u8> = []
+    put_blob(mut name, machine)
+    let console = std.text.from_utf8_lossy(call(key, home, CONSOLE, name[..], COMMAND_TIMEOUT)?[..])
+    let origin = freeze_on(key, home, machine)?
+    Desk.with({ mut w => w.run.console = console.clone(); w.run.origin = .Some(origin.clone()) })
+    provide { Watcher.OnWall } { let _ = spread(key, origin, s)? }
+}
+
+/// Runs the swarm that the page asked for, if any.
+fn run_next(key: [u8; 32]) needs { Desk, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    let work: Option<(str, u32, u32)> = .None
+    Desk.with({ mut w => if w.wanted { w.wanted = false; work = .Some((w.run.machine.clone(), w.run.start, w.run.count)) } })
+    let (machine, start, count) = work ?? return
+    let error = ""
+    try { run_wanted(key, machine, swarm_for(start, count))? } catch { e => error = e.text() }
+    let now = std.sys.Clock.now()
+    Desk.with({ mut w => w.run.active = false; w.run.error = error.clone(); w.run.ms = (now - w.run.begin) / 1000000 })
+}

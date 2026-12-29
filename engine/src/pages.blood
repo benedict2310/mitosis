@@ -1,0 +1,203 @@
+namespace mitosis
+
+/// What the page asks for since it last asked: batches of run `run` after the first `from`.
+@derive(Copy, std.Json)
+priv struct StateAsk { run: u64, from: u64 }
+
+@derive(std.Json)
+priv struct StateAnswer {
+    run: u64, machine: str, start: u32, count: u32, active: bool, ms: u64, error: str, console: str
+    batches: Vec<Batch>, nodes: Vec<NodeView>
+}
+
+@derive(std.Json)
+priv struct ForkAsk { machine: str, start: u32, count: u32 }
+
+/// Without `clock`, to the end.
+@derive(std.Json)
+priv struct ReplayAsk { future: u32, node: str, clock: Option<u64> }
+
+@derive(std.Json)
+priv struct ReplayAnswer {
+    from: u64, arrives: u64, end: u64, fault: u64, fault_pc: u64, verdict: str
+    clock: u64, pc: u64, level: u32, digest: str, text: str
+}
+
+@derive(Copy, std.Json)
+priv struct StartAsk { fixed: bool }
+
+@derive(std.Json)
+priv struct MachineAsk { machine: str }
+
+@derive(std.Json)
+priv struct MoveAsk { machine: str, to: str }
+
+@derive(std.Json)
+priv struct Said { text: str }
+
+/// What the page can start: the kernel, and the app before and after the fix.
+struct Images { kernel: Vec<u8>, buggy: Vec<u8>, fixed: Vec<u8> }
+
+priv const MAX_FUTURES: u32 = 100000
+
+priv fn elapsed(r: Run) -> u64 needs { std.sys.Clock } {
+    if r.active { (std.sys.Clock.now() - r.begin) / 1000000 } else { r.ms }
+}
+
+priv fn state(ask: StateAsk) -> StateAnswer needs { Desk, std.sys.Clock } {
+    let answer = StateAnswer { run: 0, machine: "", start: 0, count: 0, active: false, ms: 0, error: "", console: "", batches: [], nodes: [] }
+    Desk.with({ mut w =>
+        let r = w.run
+        let from = if ask.run == r.id { std.num.min(ask.from, r.batches.len()) } else { 0 }
+        answer = StateAnswer {
+            run: r.id, machine: r.machine.clone(), start: r.start, count: r.count, active: r.active, ms: elapsed(r),
+            error: r.error.clone(), console: r.console.clone(), batches: r.batches[from..r.batches.len()].to_vec(), nodes: w.nodes.clone(),
+        }
+    })
+    answer
+}
+
+priv fn begin_fork(ask: ForkAsk) needs { Desk, std.sys.Clock } fails { WireError } {
+    if ask.count == 0 || ask.count > MAX_FUTURES || ask.start > (1 << 30) { fail refuse("a wall has 1 to $MAX_FUTURES futures") }
+    let busy = false
+    let now = std.sys.Clock.now()
+    Desk.with({ mut w =>
+        busy = w.run.active
+        if !busy {
+            w.run = Run {
+                id: w.run.id + 1, machine: ask.machine.clone(), start: ask.start, count: ask.count,
+                active: true, begin: now, ms: 0, error: "", origin: .None, batches: [], console: "",
+            }
+            w.wanted = true
+        }
+    })
+    if busy { fail refuse("a fork is still running") }
+}
+
+priv fn replay_scene(key: [u8; 32], ask: ReplayAsk) -> ReplayAnswer
+    needs { Desk, std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+{
+    let origin: Option<Origin> = .None
+    let s = swarm_for(ask.future, 1)
+    Desk.with({ mut w => if w.run.origin is .Some(o) { if o.nodes.any({ n: str => n == ask.node }) { origin = .Some(o.clone()) } } })
+    let o = origin ?? fail refuse("fork a machine first")
+    let scene = inspect_on(key, o, s, ask.node, ask.future, ask.clock ?? std.u64.MAX)?
+    let m = scene.moment
+    ReplayAnswer {
+        from: m.from, arrives: m.arrives, end: m.end, fault: m.fault, fault_pc: m.fault_pc, verdict: m.verdict.label(),
+        clock: m.clock, pc: m.pc, level: m.level, digest: std.enc.hex_32(scene.digest), text: scene.text.clone(),
+    }
+}
+
+/// Boots a machine under a name that is still free, and types the start of a command.
+priv fn start_shop(key: [u8; 32], images: Images, fixed: bool) -> str
+    needs { Desk, std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+{
+    let taken: Vec<str> = []
+    let at: Option<str> = .None
+    Desk.with({ mut w => for n in w.nodes {
+        if n.up && at is .None { at = .Some(n.at.clone()) }
+        for m in n.machines { taken.push(m.name.clone()) }
+    } })
+    let node = at ?? fail refuse("no node is up")
+    let base = if fixed { "shop-fixed" } else { "shop" }
+    let name = base.clone()
+    let n = 1u32
+    while taken.any({ t: str => t == name }) { n += 1; name = "$base-$n" }
+    let body: Vec<u8> = []
+    put_blob(mut body, name)
+    put_blob(mut body, images.kernel[..])
+    put_blob(mut body, if fixed { images.fixed[..] } else { images.buggy[..] })
+    let _ = call(key, node, START, body[..], COMMAND_TIMEOUT)?
+    type_into(key, node, name, "ap")?
+    look_around(key)
+    name
+}
+
+priv fn type_into(key: [u8; 32], node: str, name: str, text: str) needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError } {
+    let body: Vec<u8> = []
+    put_blob(mut body, name)
+    put_blob(mut body, text)
+    let _ = call(key, node, TYPE, body[..], COMMAND_TIMEOUT)?
+}
+
+priv fn move_shop(key: [u8; 32], ask: MoveAsk) -> str needs { Desk, std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError } {
+    let body: Vec<u8> = []
+    put_blob(mut body, ask.machine)
+    put_blob(mut body, ask.to)
+    let said = call(key, home_of(ask.machine)?, MOVE, body[..], COMMAND_TIMEOUT)?
+    look_around(key)
+    std.text.from_utf8_lossy(said[..])
+}
+
+priv fn console_of(key: [u8; 32], machine: str) -> str needs { Desk, std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError } {
+    let body: Vec<u8> = []
+    put_blob(mut body, machine)
+    std.text.from_utf8_lossy(call(key, home_of(machine)?, CONSOLE, body[..], COMMAND_TIMEOUT)?[..])
+}
+
+/// The page and its requests. Every request except the page itself needs `secret`, so other web
+/// sites open in the same browser cannot command the cluster.
+layer Pages(key: [u8; 32], secret: str, images: Images): http.App needs { Desk, std.os.Libc, std.sys.Clock, std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Post, "/api/state", 1)?
+        b.add(.Post, "/api/fork", 2)?
+        b.add(.Post, "/api/replay", 3)?
+        b.add(.Post, "/api/start", 4)?
+        b.add(.Post, "/api/finish", 5)?
+        b.add(.Post, "/api/move", 6)?
+        b.add(.Post, "/api/console", 7)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id == 0 {
+            return http.Response.bytes(200, std.bytes.of_str(WALL_PAGE))
+                .with_content_type("text/html; charset=utf-8")
+                .with_header("Cache-Control", "no-store")
+                .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'")
+        }
+        let given = req.bearer() ?? ""
+        if !std.crypto.ct_eq(std.hash.blake3(given), std.hash.blake3(secret)) { return http.Response.json(401, Said { text: "open the address that mitosis printed" }) }
+        try {
+            match req.route_id {
+                1 => http.Response.json(200, state(req.json<StateAsk>()?))
+                2 => { begin_fork(req.json<ForkAsk>()?)?; http.Response.json(200, Said { text: "" }) }
+                3 => http.Response.json(200, replay_scene(key, req.json<ReplayAsk>()?)?)
+                4 => http.Response.json(200, Said { text: start_shop(key, images, req.json<StartAsk>()?.fixed)? })
+                5 => {
+                    let ask = req.json<MachineAsk>()?
+                    type_into(key, home_of(ask.machine)?, ask.machine, "p\r")?
+                    http.Response.json(200, Said { text: "" })
+                }
+                6 => http.Response.json(200, Said { text: move_shop(key, req.json<MoveAsk>()?)? })
+                _ => http.Response.json(200, Said { text: console_of(key, req.json<MachineAsk>()?.machine)? })
+            }
+        } catch {
+            http.Answered { answer } => answer
+            WireError.Malformed => http.Response.json(502, Said { text: WireError.Malformed.text() })
+            WireError.Unauthenticated => http.Response.json(502, Said { text: WireError.Unauthenticated.text() })
+            WireError.Unreachable { why } | WireError.Refused { why } => http.Response.json(502, Said { text: why })
+        }
+    }
+}
+
+/// Serves the page to this computer until the process ends.
+fn serve_wall(listener: std.os.Fd, key: [u8; 32], secret: str, images: Images)
+    needs { Desk, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, WireError }
+{
+    let stop = std.sync.Atomic.new<bool>(false)
+    scope {
+        let runner = fork { while !stop.load(.Acquire) { run_next(key); std.sys.Clock.sleep(std.time.millis(10)) } }
+        let watcher = fork { while !stop.load(.Acquire) { look_around(key); std.sys.Clock.sleep(std.time.millis(700)) } }
+        defer { stop.store(true, .Release); runner.join_ok(); watcher.join_ok() }
+        provide { Pages(key, secret, images) } {
+            try { http.serve_on(listener, http.ServeOptions {}, |_: u64| -> http.TickAction { .Continue })? } catch {
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+                _ => fail refuse("two pages have the same address")
+            }
+        }
+    }
+}
