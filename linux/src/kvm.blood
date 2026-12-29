@@ -93,6 +93,43 @@ pub fn Checkpoint.fork(c: Checkpoint) -> Machine needs { Kvm } fails { MachineEr
     Machine { vm }
 }
 
+/// The whole machine as bytes: its processor and devices, then each page that is not empty.
+pub fn Checkpoint.pack(c: Checkpoint, mut out: Vec<u8>) needs { Kvm } fails { MachineError } {
+    let m = c.fork()?
+    defer { m.stop() }
+    out.push_bytes(c.state[..])
+    let page: [u8; 4096] = [0; 4096]
+    let empty: [u8; 4096] = [0; 4096]
+    let at = 0u64
+    while at < MEMORY {
+        m.read(at, mut page)?
+        if !page[..].eq(empty) {
+            let head: [u8; 8] = [0; 8]
+            std.bytes.store_u64_le_slice(mut head, 0, at)
+            out.push_bytes(head)
+            out.push_bytes(page)
+        }
+        at += PAGE
+    }
+}
+
+/// Rebuilds a machine that `pack` wrote, perhaps on another computer.
+pub fn unpack(bytes: [u8]) -> Checkpoint needs { Kvm } fails { MachineError } {
+    let size = Kvm.state_size()
+    if bytes.len() < size || (bytes.len() - size) % (PAGE + 8) != 0 { fail .BadImage }
+    let m = Machine.empty()?
+    defer { m.stop() }
+    if Kvm.load(m.vm, bytes[0..size]) == 0 { fail .Refused }
+    let i = size
+    while i < bytes.len() {
+        m.write(std.bytes.load_u64_le(bytes, i), bytes[i + 8..i + 8 + PAGE])?
+        i += PAGE + 8
+    }
+    let fd = Kvm.freeze(m.vm)
+    if fd < 0 { fail .NoMemory }
+    Checkpoint { fd, state: bytes[0..size].to_vec() }
+}
+
 pub fn Checkpoint.close(move c: Checkpoint) needs { Kvm } {
     match c { Checkpoint { fd, state: _ } => Kvm.close(fd) }
 }

@@ -96,4 +96,24 @@ pub fn Frozen.fork(f: Frozen) -> Doom needs { Kvm } fails { MachineError } {
     Doom { m: f.c.fork()?, desk: f.desk, player: f.player }
 }
 
+pub fn Frozen.pack(f: Frozen) -> Vec<u8> needs { Kvm } fails { MachineError } {
+    let out: Vec<u8> = Vec.filled(8, 0)
+    std.bytes.store_u64_le_slice(mut out[..], 0, f.desk)
+    f.c.pack(mut out)?
+    out
+}
+
+/// Rebuilds a game that `pack` wrote, perhaps on another computer.
+pub fn unpack_game(bytes: [u8]) -> Frozen needs { Kvm } fails { MachineError } {
+    if bytes.len() < 8 { fail .BadImage }
+    let desk = std.bytes.load_u64_le(bytes, 0)
+    let c = unpack(bytes[8..bytes.len()])?
+    let player = try {
+        let m = c.fork()?
+        defer { m.stop() }
+        look(m, desk)?
+    } catch { e => { c.close(); fail e } }
+    Frozen { c, desk, player }
+}
+
 pub fn Frozen.close(move f: Frozen) needs { Kvm } { match f { Frozen { c, desk: _, player: _ } => c.close() } }

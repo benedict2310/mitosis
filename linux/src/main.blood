@@ -57,7 +57,16 @@ priv fn run(a: Args) -> u8
     let b = best(ends) ?? return 1
     let same = match futures.try_one(moment, b.future) { .Ok(again) => again == b, .Err(e) => fail e }
     say("future ${b.future} lived with ${b.player.health} health and ${b.player.kills - moment.player.kills} more kills; played again it ended ${if same { "the same" } else { "differently" }}")?
-    if same { 0 } else { 2 }
+    t = std.sys.Clock.now()
+    let bytes = moment.pack()?
+    let packed = since(t)
+    t = std.sys.Clock.now()
+    let copy = unpack_game(bytes[..])?
+    defer { copy.close() }
+    let unpacked = since(t)
+    let moved = match futures.try_one(copy, b.future) { .Ok(again) => again == b, .Err(e) => fail e }
+    say("packed ${bytes.len() / 1000000} MB in $packed ms and rebuilt it in $unpacked ms; there it ended ${if moved { "the same" } else { "differently" }}")?
+    if same && moved { 0 } else { 2 }
 }
 
 priv fn complain(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("linux: $message"); 2 }
