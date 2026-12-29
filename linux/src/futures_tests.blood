@@ -49,3 +49,35 @@ test "a machine's memory can be written and read, but not past its end" {
         assert held
     }
 }
+
+/// An image of a kernel that writes to port 0x80 forever.
+priv fn chatterbox() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(124, 0)
+    std.bytes.store_u32_le_slice(mut b[..], 0, 0x464c457f)
+    b[4] = 2
+    std.bytes.store_u64_le_slice(mut b[..], 24, 0x100000)
+    std.bytes.store_u64_le_slice(mut b[..], 32, 64)
+    b[54] = 56
+    b[56] = 1
+    b[64] = 1
+    std.bytes.store_u64_le_slice(mut b[..], 72, 120)
+    std.bytes.store_u64_le_slice(mut b[..], 88, 0x100000)
+    std.bytes.store_u64_le_slice(mut b[..], 96, 4)
+    let code: [u8; 4] = [0xe6, 0x80, 0xeb, 0xfc] // out 0x80, al; jmp back
+    for i in 0..4u64 { b[120 + i] = code[i] }
+    b
+}
+
+test "a guest that keeps writing to ports still runs out of time" {
+    provide { Kvm, std.sys.Host } {
+        if Kvm.open() != 0 { return }
+        let m = Machine.boot(chatterbox()[..], [])?
+        let begin = std.sys.Clock.now()
+        m.limit(200)
+        let writes = 0u64
+        let late = try { while m.run()?.port == 0x80 { writes += 1 }; false } catch { e => e == .TimedOut }
+        m.stop()
+        let took = (std.sys.Clock.now() - begin) / 1000000
+        assert writes > 1 && late && took >= 200 && took < 2000
+    }
+}

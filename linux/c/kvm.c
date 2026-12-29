@@ -33,6 +33,7 @@ struct vm {
     uint8_t *mem;
     size_t len;
     struct kvm_run *run;
+    struct timespec end; /* when `linux_run` gives up */
 };
 
 /* Registers a guest kernel sets once and expects to keep. */
@@ -180,28 +181,46 @@ uint32_t linux_start(uint64_t h, uint64_t entry, uint64_t info, uint64_t stack, 
     return ioctl(v->cpu, KVM_SET_SREGS, &s) == 0 && ioctl(v->cpu, KVM_SET_REGS, &r) == 0;
 }
 
-static int arm(uint32_t ms) {
+/* Interrupts this thread at `end`, at once if that has passed, or never if it is zero. */
+static int arm(struct timespec end) {
     if (!has_timer) {
         struct sigevent ev = {.sigev_notify = SIGEV_THREAD_ID, .sigev_signo = SIGRTMIN + 3};
         ev.sigev_notify_thread_id = (int)syscall(SYS_gettid);
         if (timer_create(CLOCK_MONOTONIC, &ev, &timer) != 0) return 0;
         has_timer = 1;
     }
-    struct itimerspec t = {.it_value = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000}};
-    return timer_settime(timer, 0, &t, NULL) == 0;
+    struct itimerspec t = {.it_value = end};
+    return timer_settime(timer, TIMER_ABSTIME, &t, NULL) == 0;
+}
+
+/* Gives the machine `ms` from now, over all runs until the next call. */
+void linux_limit(uint64_t h, uint32_t ms) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    t.tv_sec += ms / 1000;
+    t.tv_nsec += (long)(ms % 1000) * 1000000;
+    if (t.tv_nsec >= 1000000000) {
+        t.tv_sec++;
+        t.tv_nsec -= 1000000000;
+    }
+    at(h)->end = t;
 }
 
 /*
- * Runs until the machine writes to a port, for at most `ms`. The result's low byte says why it
+ * Runs until the machine writes to a port or passes its limit, which it must have. The result's low byte says why it
  * stopped: 1 for a write, with the port in bits 8 to 23 and the value in the upper half, 2 when the
  * machine shut down, 3 when time ran out, 4 when KVM failed.
  */
-uint64_t linux_run(uint64_t h, uint32_t ms) {
+uint64_t linux_run(uint64_t h) {
     struct vm *v = at(h);
     struct kvm_run *r = v->run;
     uint64_t why = 4;
-    if (!arm(ms)) return why;
-    running = r;
+    if (v->end.tv_sec == 0) return why;
+    running = r; /* before arming, or a limit that has just passed would be missed */
+    if (!arm(v->end)) {
+        running = NULL;
+        return why;
+    }
     for (;;) {
         if (ioctl(v->cpu, KVM_RUN, 0) < 0) {
             if (errno == EINTR && !r->immediate_exit) continue;
@@ -228,7 +247,7 @@ uint64_t linux_run(uint64_t h, uint32_t ms) {
     }
     running = NULL;
     r->immediate_exit = 0;
-    arm(0);
+    arm((struct timespec){0});
     return why;
 }
 
