@@ -1,0 +1,177 @@
+namespace linux
+
+priv const LOOK: u64 = 1000000000
+/// How long a node may take to receive a moment. One that needs longer would hold up the fork.
+priv const HURRY: u64 = 2000000000
+priv const SEND: u64 = 20000000000
+/// The longest pause before the whole level is sent again to a node that did not take it.
+priv const LONG_PAUSE: u64 = 128000000000
+
+/// The nodes that play futures for this game, and the start of the level they need for it.
+pub struct Crew { priv key: [u8; 32], priv nodes: Vec<str>, priv id: [u8; 32], priv start: Vec<u8> }
+
+pub fn Crew.new(key: [u8; 32], nodes: Vec<str>, start: Frozen) -> Crew needs { Kvm } fails { MachineError } {
+    let bytes = if nodes.len() == 0 { [] } else { start.pack()? }
+    Crew { key, nodes: nodes.clone(), id: std.hash.blake3(bytes[..]), start: bytes }
+}
+
+pub fn Crew.is_empty(c: Crew) -> bool { c.nodes.len() == 0 }
+
+/// Sends something large, which a slow link may take long to carry.
+priv fn Crew.send(c: Crew, node: str, kind: u8, body: [u8]) needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError } {
+    let _ = link.call(c.key, node, kind, body, SEND + link.transfer_time(body.len()))?
+}
+
+priv fn Crew.holds(c: Crew, node: str) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError } {
+    link.call(c.key, node, HOLDS, c.id, LOOK)?[..].eq([1])
+}
+
+/// Gives `node` the start of the level, unless it has it or the game stops. `sending` tells whether it began.
+priv fn Crew.equip(c: Crew, node: str, stop: std.sync.Atomic<bool>, mut sending: bool) needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError } {
+    if c.holds(node)? { return }
+    sending = true
+    let at = 0u64
+    while at < c.start.len() && !stop.load(.Acquire) {
+        let end = std.num.min(at + PART, c.start.len())
+        let body: Vec<u8> = Vec.with_capacity(48 + end - at)
+        body.push_bytes(c.id)
+        link.put_u64(mut body, c.start.len())
+        link.put_u64(mut body, at)
+        body.push_bytes(c.start[at..end])
+        c.send(node, BASE, body[..])?
+        at = end
+    }
+}
+
+/// Keeps `node` supplied with the start of the level until the game stops, even if it restarts.
+priv fn Crew.supply(c: Crew, node: str, stop: std.sync.Atomic<bool>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio }
+{
+    let last = ""
+    let pause = LOOK
+    while !stop.load(.Acquire) {
+        let sending = false
+        let state = try { c.equip(node, stop, mut sending)?; pause = LOOK; "is ready" } catch { e => {
+            if sending { pause = std.num.min(pause * 2, LONG_PAUSE) }
+            "cannot help: ${e.text()}"
+        } }
+        if state != last && !stop.load(.Acquire) { link.note("$node $state") }
+        last = state
+        let end = std.sys.Clock.now() + pause
+        while std.sys.Clock.now() < end && !stop.load(.Acquire) { std.sys.Clock.sleep(std.time.nanos(LOOK / 10)) }
+    }
+}
+
+/// Supplies all nodes until the game stops. Nobody waits for a slow one.
+pub fn Crew.supply_all(c: Crew, stop: std.sync.Atomic<bool>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks }
+{
+    scope {
+        let supplies: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(c.nodes.len())
+        for i in 0..c.nodes.len() { supplies.push_linear(fork { c.supply(c.nodes[i], stop) }) }
+        for s in move supplies { s.join_ok() }
+    }
+}
+
+/// The nodes that hold the start and now also `moment`: its digest and its changes.
+priv fn Crew.ready(c: Crew, moment: Vec<u8>) -> Vec<str>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks }
+{
+    let good = std.tasks.par_map_dynamic(c.nodes[..], 1, { node: str =>
+        try {
+            if !c.holds(node)? { fail link.refuse("it does not have the level yet") }
+            let _ = link.call(c.key, node, MOMENT, moment[..], HURRY)?
+            true
+        } catch { e => { link.note("$node cannot help: ${e.text()}"); false } }
+    })
+    let out: Vec<str> = []
+    for i in 0..c.nodes.len() { if good[i] { out.push(c.nodes[i].clone()) } }
+    out
+}
+
+/// Films `count` of the futures here, from the one at `at` on. `None` when a machine failed.
+priv fn Futures.part(f: Futures, from: Frozen, at: u32, count: u32) -> Option<Vec<Film>>
+    needs { Kvm, std.sys.Stdio, std.tasks.Tasks }
+{
+    try { .Some(Futures { style: f.style, start: f.start + at, count, frames: f.frames }.films(from)?) } catch {
+        e => { link.note("this computer cannot help: ${e.text()}"); .None }
+    }
+}
+
+/// Films every future of `moment`, and counts the nodes that filmed some. This computer plays too
+/// while the nodes get ready, and again at the end, so that no slow node holds up the rest.
+pub fn Crew.films(c: Crew, start: Frozen, moment: Frozen, f: Futures) -> (Vec<Film>, u32)
+    needs { Kvm, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { MachineError, link.WireError }
+{
+    let changes = moment.pack_since(start)?
+    let id = std.hash.blake3(changes[..])
+    let body: Vec<u8> = Vec.with_capacity(64 + changes.len())
+    body.push_bytes(c.id)
+    body.push_bytes(id)
+    body.push_bytes(changes[..])
+    // The nodes play `left` futures from the first on, and this computer the shares after them.
+    let left = f.count
+    let own: Vec<Vec<Film>> = []
+    let nodes: Vec<str> = []
+    let asked = std.sync.Atomic.new(false)
+    scope {
+        let asking = fork { let good = c.ready(body); asked.store(true, .Release); good }
+        while left > 0 && !asked.load(.Acquire) {
+            let at = (left - 1) / FILM_SHARE * FILM_SHARE
+            own.push(f.part(moment, at, left - at) ?? break)
+            left = at
+        }
+        nodes = asking.join_ok()
+    }
+    let films: Vec<Film> = []
+    let used = 0u32
+    if left > 0 && nodes.len() == 0 {
+        own.push(Futures { style: f.style, start: f.start, count: left, frames: f.frames }.films(moment)?)
+    } else if left > 0 {
+        let jobs = std.sync.Channel.new<(u32, u32)>(1)
+        let results = std.sync.Channel.new<Option<Vec<Film>>>(1)
+        let got: std.Result<link.Spread<Vec<Film>>, link.WireError> = .Err(link.broken("no nodes are left"))
+        scope {
+            let sharing = fork { let all = c.share_out(nodes, id, f, left, jobs, results); jobs.close(); all }
+            while true {
+                let (at, count) = try { jobs.recv()? } catch { std.sync.ChannelClosed => break }
+                let _ = results.send(f.part(moment, at, count))
+            }
+            got = sharing.join_ok()
+        }
+        jobs.release()
+        results.release()
+        let done = match got { .Ok(d) => d, .Err(e) => fail e }
+        for part in done.parts { for film in part { films.push(film.clone()) } }
+        for w in done.workers { if w.ran > 0 { used += 1 } }
+    }
+    for i in 0..own.len() { for film in own[own.len() - 1 - i] { films.push(film.clone()) } }
+    (films, used)
+}
+
+/// Films the first `count` futures of the moment `id` on `nodes`, and on whoever serves `jobs`.
+priv fn Crew.share_out(c: Crew, nodes: Vec<str>, id: [u8; 32], f: Futures, count: u32,
+    jobs: std.sync.Channel<(u32, u32)>, results: std.sync.Channel<Option<Vec<Film>>>) -> std.Result<link.Spread<Vec<Film>>, link.WireError>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio }
+{
+    try {
+        .Ok(link.spread<Vec<Film>>(c.key, nodes, count, FILM_SHARE, FILMS,
+            |at: u32, count: u32| -> Vec<u8> {
+                let ask: Vec<u8> = []
+                ask.push_bytes(id)
+                for v in [f.start + at, count, f.frames] { link.put_u32(mut ask, v) }
+                ask
+            },
+            |mut r: link.Fields, at: u32, count: u32| -> std.Result<Vec<Film>, link.WireError> {
+                try {
+                    let some: Vec<Film> = []
+                    for i in 0..count { some.push(read_film(mut r, f.start + at + i, f.frames)?) }
+                    r.end()?
+                    .Ok(some)
+                } catch { e => .Err(e) }
+            },
+            |_: str, _: Vec<Film>| -> () {},
+            |at: u32, count: u32| -> bool { match jobs.try_send((at, count)) { .Ok(_) => true, .Err(_) => false } },
+            || -> Option<Option<Vec<Film>>> { match results.try_recv() { .Ok(films) => .Some(films), .Err(_) => .None } })?)
+    } catch { e => .Err(e) }
+}

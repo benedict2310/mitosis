@@ -1,0 +1,23 @@
+namespace mitosis
+
+priv fn denied(mut n: Node, role: link.Role, kind: u8) -> bool needs { Guest, Cluster, std.sys.Clock } fails { link.WireError } {
+    try { let _ = n.handle(role, link.Fields.new([kind]))?; false } catch {
+        link.WireError.Refused { why } => why == "this token does not allow that"
+        link.WireError.Malformed => false
+        e => fail e
+    }
+}
+
+test "users cannot offer machines or fetch their memory, and nodes cannot give commands" {
+    provide { Guest, std.sys.Host } {
+        let net = network()
+        defer { std.sync.Shared.release_mutex(move net) }
+        provide { Direct(net) } {
+            let n = Node.new(1, BUILD)
+            for kind in [OFFER, IMAGE] { assert denied(mut n, .User, kind)? && !denied(mut n, .Peer, kind)? }
+            for kind in [START, TYPE, CONSOLE, MOVE, STATUS, FORK, REPLAY] {
+                assert denied(mut n, .Peer, kind)? && !denied(mut n, .User, kind)?
+            }
+        }
+    }
+}

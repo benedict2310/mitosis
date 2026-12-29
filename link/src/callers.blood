@@ -1,4 +1,4 @@
-namespace mitosis
+namespace link
 
 /// Who sent a frame, proved by the key it was sealed with.
 @derive(Copy, Eq, Show)
@@ -34,6 +34,11 @@ priv const MAX_USERS: u64 = 48
 priv const HEAD_TIMEOUT: u64 = 5000000000
 priv const BODY_TIMEOUT: u64 = 10000000000
 priv const LISTENER: u64 = 0
+/// Bytes a second on the slowest link between nodes that still works, about 0.26 Mbit/s.
+priv const SLOWEST: u64 = 32768
+
+/// How long `len` bytes may take between nodes.
+pub fn transfer_time(len: u64) -> u64 { len * SECOND / SLOWEST }
 
 /// A connection whose request has not fully arrived.
 priv linear struct Caller {
@@ -48,6 +53,10 @@ priv linear struct Caller {
 /// One whole request. `fd` still expects an answer.
 pub linear struct Request { pub fd: std.os.Fd, pub role: Role, pub fields: Fields }
 
+pub fn Request.open(move r: Request) -> (std.os.Fd, Role, Fields) {
+    match r { Request { fd, role, fields } => (fd, role, fields) }
+}
+
 /// Everyone connecting to a server. None of them can hold the server up. One without a key
 /// costs it at most a frame head and never takes the place of one with a key. Users cannot fill
 /// the places nodes need.
@@ -55,12 +64,14 @@ pub linear struct Callers {
     priv poll: std.sys.Poller
     priv waiting: Vec<Caller>
     priv next_token: u64
+    /// When the server last left to handle a request, or 0.
+    priv left: u64
 }
 
 pub fn Callers.new(listener: std.os.Fd) -> Callers needs { std.sys.Poll } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
-    Callers { poll, waiting: Vec.new(), next_token: 1 }
+    Callers { poll, waiting: Vec.new(), next_token: 1, left: 0 }
 }
 
 /// Closing a connection also takes it out of the poll queue.
@@ -106,7 +117,7 @@ priv fn Caller.read(mut w: Caller, keys: Keys, now: u64) -> bool needs { std.sys
     let (role, len) = open_head(keys, w.rx.view_of())?
     w.role = .Some(role)
     w.want += len
-    w.end = now + BODY_TIMEOUT
+    w.end = now + BODY_TIMEOUT + if role == .Peer { transfer_time(len) } else { 0 }
     false
 }
 
@@ -115,6 +126,9 @@ pub fn Callers.next(mut c: Callers, listener: std.os.Fd, keys: Keys, until: u64)
     needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
 {
     let events: Vec<std.sys.PollEvent> = []
+    // Nobody was read while the server was away, so that time does not count against them.
+    if c.left > 0 { let away = std.sys.Clock.now() - c.left; for i in 0..c.waiting.len() { c.waiting[i].end += away } }
+    c.left = 0
     while true {
         let now = std.sys.Clock.now()
         let wake = until
@@ -143,6 +157,7 @@ pub fn Callers.next(mut c: Callers, listener: std.os.Fd, keys: Keys, until: u64)
                 match caller { Caller { fd, rx, role, .. } => {
                     let body = rx.view_of()[FRAME_HEAD..rx.len()]
                     if role is .Some(role) && rx.view_of()[4..FRAME_SIGNED].eq(std.hash.blake3(body)) {
+                        c.left = std.sys.Clock.now()
                         return .Some(Request { fd, role, fields: Fields.new(body.to_vec()) })
                     }
                     note("dropped a caller: damaged request")

@@ -55,10 +55,10 @@ priv fn addresses() -> Vec<str> needs { Desk } {
 }
 
 /// The node that runs `machine`.
-priv fn home_of(machine: str) -> str needs { Desk } fails { WireError } {
+priv fn home_of(machine: str) -> str needs { Desk } fails { link.WireError } {
     let home: Option<str> = .None
     Desk.with({ mut w => for n in w.nodes { if n.up && n.machines.any({ m: Seen => m.name == machine }) { home = .Some(n.at.clone()) } } })
-    home ?? fail refuse("no node runs $machine")
+    home ?? fail link.refuse("no node runs $machine")
 }
 
 /// Every state that `Node.status` writes, but for "gone".
@@ -77,12 +77,12 @@ fn seen_in(line: str) -> Option<Seen> {
 
 priv fn look_at(key: [u8; 32], at: str) -> NodeView needs { std.os.Libc, std.sys.Clock, std.sys.Net } {
     try {
-        let text = std.text.from_utf8_lossy(call(key, at, STATUS, [], LOOK_TIMEOUT)?[..])
+        let text = std.text.from_utf8_lossy(link.call(key, at, STATUS, [], LOOK_TIMEOUT)?[..])
         let machines: Vec<Seen> = []
         for line in text.split("\n") { if seen_in(line) is .Some(m) { machines.push(m) } }
         NodeView { at: at.clone(), up: true, machines }
     } catch {
-        WireError.Malformed | WireError.Unauthenticated | WireError.Unreachable { .. } | WireError.Refused { .. } =>
+        link.WireError.Malformed | link.WireError.Unauthenticated | link.WireError.Unreachable { .. } | link.WireError.Refused { .. } =>
             NodeView { at: at.clone(), up: false, machines: [] }
     }
 }
@@ -92,7 +92,7 @@ fn look_around(key: [u8; 32]) needs { Desk, std.os.Libc, std.sys.Clock, std.sys.
     let known: Vec<str> = []
     for at in addresses() {
         try { known = nodes_from(key, at)?; break } catch {
-            WireError.Malformed | WireError.Unauthenticated | WireError.Unreachable { .. } | WireError.Refused { .. } => continue
+            link.WireError.Malformed | link.WireError.Unauthenticated | link.WireError.Unreachable { .. } | link.WireError.Refused { .. } => continue
         }
     }
     for at in addresses() { if !known.any({ k: str => k == at }) { known.push(at.clone()) } }
@@ -111,12 +111,12 @@ layer Watcher.OnWall: Watcher needs { Desk } {
 }
 
 priv fn run_wanted(key: [u8; 32], machine: str, s: Swarm)
-    needs { Desk, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { WireError }
+    needs { Desk, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { link.WireError }
 {
     let home = home_of(machine)?
     let name: Vec<u8> = []
-    put_blob(mut name, machine)
-    let console = std.text.from_utf8_lossy(call(key, home, CONSOLE, name[..], COMMAND_TIMEOUT)?[..])
+    link.put_blob(mut name, machine)
+    let console = std.text.from_utf8_lossy(link.call(key, home, CONSOLE, name[..], COMMAND_TIMEOUT)?[..])
     let origin = freeze_on(key, home, machine)?
     Desk.with({ mut w => w.run.console = console.clone(); w.run.origin = .Some(origin.clone()) })
     provide { Watcher.OnWall } { let _ = spread(key, origin, s)? }

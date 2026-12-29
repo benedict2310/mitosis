@@ -193,7 +193,7 @@ function show(r) {
   $('wall').style.width = Math.floor($('wall').width * size) + 'px';
   enter('wall');
   $('over').hidden = true;
-  say(FUTURES + ' Linux machines, each with different key presses. The ten seconds took ' + (r.ms / 1000).toFixed(1) + ' s to compute.');
+  say(FUTURES + ' Linux machines, each with different key presses. The ten seconds took ' + (r.ms / 1000).toFixed(1) + ' s to compute' + (r.nodes ? ' on ' + r.nodes + (r.nodes === 1 ? ' node.' : ' nodes.') : '.'));
   began = 0; skipped = false;
   load(r);
   requestAnimationFrame(play);

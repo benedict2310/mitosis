@@ -1,0 +1,158 @@
+namespace link
+
+const SECOND: u64 = 1000000000
+priv const CONNECT_TIMEOUT: u64 = 2 * SECOND
+priv const ANSWER_TIMEOUT: u64 = 5 * SECOND
+pub const REPLY: u8 = 100
+pub const REFUSAL: u8 = 101
+
+pub fn refuse(why: str) -> WireError { .Refused { why: why.clone() } }
+
+pub fn broken(why: str) -> WireError { .Unreachable { why: why.clone() } }
+
+pub fn note(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("mitosis: $line") }
+
+/// The next connection, or nothing if it went away before it could be taken.
+pub fn next_caller(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Stdio } {
+    try {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+        .Some(fd)
+    } catch { std.sys.IoError { kind, .. } => { note("could not accept a connection: $kind"); .None } }
+}
+
+/// Waits until `fd` is ready for `events` or the clock passes `end`.
+pub fn wait_ready(fd: std.os.Fd, events: i16, end: u64) -> bool needs { std.os.Libc, std.sys.Clock } fails { WireError } {
+    while true {
+        let now = std.sys.Clock.now()
+        let ms = if end > now { (end - now + 999999) / 1000000 } else { 0 }
+        let batch = std.os.poll_batch_fd(fd.borrow(), events)
+        try {
+            if std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), ms.to_i32())? > 0 { return true }
+            if ms == 0 { return false }
+        } catch { std.os.Errno { code } => if code != std.os.EINTR { fail broken("poll failed") } }
+    }
+    false
+}
+
+pub fn send_frame(fd: std.os.Fd, key: [u8; 32], body: [u8], end: u64)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+{
+    let frame = std.bytes.Bytes.from_vec(seal(key, body))
+    let at = 0u64
+    while at < frame.len() {
+        if !wait_ready(fd, std.os.POLLOUT, end)? { fail broken("timed out") }
+        at += try { std.sys.Net.send_from(fd, frame, at)? } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { 0 } else { fail broken("connection lost") }
+        }
+    }
+}
+
+/// Reads the answer to a request sealed with `key`.
+pub fn recv_frame(fd: std.os.Fd, key: [u8; 32], end: u64) -> Fields
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+{
+    let rx = std.bytes.Bytes.new()
+    let want = FRAME_HEAD
+    while rx.len() < want {
+        if !wait_ready(fd, std.os.POLLIN, end)? { fail broken("timed out") }
+        let got = try { std.sys.Net.recv_upto(fd, mut rx, want - rx.len())? } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { continue } else { fail broken("connection lost") }
+        }
+        if got == 0 { fail broken("connection closed; the token may be wrong") }
+        if want == FRAME_HEAD && rx.len() == want {
+            let (_, len) = open_head(Keys { peer: key, user: .None }, rx.view_of())?
+            want += len
+        }
+    }
+    open_frame(rx)?
+}
+
+/// The contents of a whole frame whose head was checked.
+fn open_frame(rx: std.bytes.Bytes) -> Fields fails { WireError } {
+    let body = rx.view_of()[FRAME_HEAD..rx.len()]
+    if !rx.view_of()[4..FRAME_SIGNED].eq(std.hash.blake3(body)) { fail .Malformed }
+    Fields.new(body.to_vec())
+}
+
+/// Sends one request on its own connection and answers the reply's contents.
+pub fn call(key: [u8; 32], to: str, kind: u8, body: [u8], timeout: u64) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+{
+    let end = std.sys.Clock.now() + timeout
+    let fd = send_request(key, to, kind, body, end)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    read_answer(fd, key, end)?
+}
+
+/// Sends one request on a new connection, on which `read_answer` waits for the reply.
+pub fn send_request(key: [u8; 32], to: str, kind: u8, body: [u8], end: u64) -> std.os.Fd
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+{
+    let now = std.sys.Clock.now()
+    let wait = std.num.min(if end > now { end - now } else { 1 }, CONNECT_TIMEOUT)
+    let addr = try { std.sys.SocketAddr.parse(to)? } catch { _ => fail refuse("addresses look like 10.0.0.1:7000") }
+    let limit = std.os.Timespec { sec: (wait / SECOND).to_i64(), nsec: (wait % SECOND).to_i64() }
+    let fd = try { std.sys.Net.connect(addr, .Some(limit))? } catch { _ => fail broken("no connection to $to") }
+    try {
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch { _ => fail broken("connection lost") }
+        send_kind(fd, key, kind, body, end)?
+    } catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+    fd
+}
+
+pub fn send_kind(fd: std.os.Fd, key: [u8; 32], kind: u8, body: [u8], end: u64)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+{
+    let out: Vec<u8> = [kind]
+    out.push_bytes(body)
+    send_frame(fd, key, out[..], end)?
+}
+
+pub fn read_answer(fd: std.os.Fd, key: [u8; 32], end: u64) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+{
+    open_answer(recv_frame(fd, key, end)?)?
+}
+
+fn open_answer(move f: Fields) -> Vec<u8> fails { WireError } {
+    let answer = f.u8()?
+    let content = f.rest()
+    if answer == REPLY { return content }
+    if answer != REFUSAL { fail .Malformed }
+    fail refuse(std.text.from_utf8_lossy(content[..]))
+}
+
+pub fn answer(fd: std.os.Fd, key: [u8; 32], kind: u8, content: [u8])
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio }
+{
+    answer_within(ANSWER_TIMEOUT, fd, key, kind, content)
+}
+
+/// Answers a caller who may take up to `timeout` to receive it. Nobody else is served meanwhile.
+pub fn answer_within(timeout: u64, fd: std.os.Fd, key: [u8; 32], kind: u8, content: [u8])
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio }
+{
+    let out: Vec<u8> = [kind]
+    out.push_bytes(content)
+    // The caller may have gone. It has to cope with a lost answer anyway.
+    try { send_frame(fd, key, out[..], std.sys.Clock.now() + timeout)? } catch { e => note("lost an answer: ${e.text()}") }
+}
+
+/// Opens a listener. Only this machine may connect unless callers need a secret token.
+pub fn listen(at: str, open: bool) -> std.os.Fd needs { std.sys.Net } fails { WireError, std.sys.IoError } {
+    let addr = try { std.sys.SocketAddr.parse(at)? } catch { _ => fail refuse("addresses look like 10.0.0.1:7000") }
+    if open && !at.starts_with("127.") && !at.starts_with("[::1]") {
+        fail refuse("listening on $at needs token files")
+    }
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+    fd
+}
+
+/// Without a token everyone uses the same well-known key, and `listen` allows only this computer.
+pub fn read_key(role: Role, token_file: Option<str>) -> [u8; 32] needs { std.sys.Fs } fails { std.sys.IoError, WireError } {
+    let secret: Vec<u8> = match token_file { .Some(path) => std.sys.Fs.read(path)?, .None => return role_key(role, []) }
+    if secret.len() < 16 { fail refuse("a token file needs at least 16 bytes") }
+    role_key(role, secret[..])
+}

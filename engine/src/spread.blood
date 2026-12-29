@@ -1,17 +1,10 @@
 namespace mitosis
 
-/// Long enough for a full share in which every future hangs.
-priv const SHARE_TIMEOUT: u64 = 180000000000
-priv const CONNECT_LIMIT: u64 = 5000000000
-
-/// A share on its way to a node, or being run by it. `end` holds until it is `sent`.
-priv linear struct Flight { priv fd: std.os.Fd, priv task: Task, priv sent: bool, priv end: u64 }
-
 /// Where a frozen machine is, and the nodes that can fork it.
 pub struct Origin { pub image: [u8; 32], pub source: str, pub nodes: Vec<str> }
 
 /// What a swarm did, and which nodes did it.
-pub struct Spread { pub outcomes: Vec<Outcome>, pub workers: Vec<Worker> }
+pub struct Spread { pub outcomes: Vec<Outcome>, pub workers: Vec<link.Worker> }
 
 priv fn request(o: Origin, s: Swarm, start: u32, count: u32) -> Vec<u8> {
     let share = Share { image: o.image, source: o.source.clone(), swarm: Swarm { start, count, spacing: s.spacing, keys: s.keys.clone(), pass: s.pass.clone() } }
@@ -22,11 +15,11 @@ priv fn request(o: Origin, s: Swarm, start: u32, count: u32) -> Vec<u8> {
 
 /// Freezes a copy of the machine called `name` on `node`.
 pub fn freeze_on(key: [u8; 32], node: str, name: str) -> Origin
-    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError }
 {
     let body: Vec<u8> = []
-    put_blob(mut body, name)
-    let f = Fields.new(call_again(key, node, FORK, body[..], COMMAND_TIMEOUT)?)
+    link.put_blob(mut body, name)
+    let f = link.Fields.new(call_again(key, node, FORK, body[..], COMMAND_TIMEOUT)?)
     let image = f.hash()?
     let nodes: Vec<str> = []
     while f.peek() is .Some(_) { nodes.push(f.text()?) }
@@ -39,43 +32,16 @@ pub fn freeze_on(key: [u8; 32], node: str, name: str) -> Origin
 /// For requests that do no harm when they arrive twice. Retries for as long as connecting may take,
 /// so a node that accepts requests but never answers is not asked again.
 priv fn call_again(key: [u8; 32], to: str, kind: u8, body: [u8], timeout: u64) -> Vec<u8>
-    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError }
 {
-    let end = std.sys.Clock.now() + CONNECT_LIMIT
+    let end = std.sys.Clock.now() + link.CONNECT_LIMIT
     while true {
-        try { return call(key, to, kind, body, timeout)? } catch {
+        try { return link.call(key, to, kind, body, timeout)? } catch {
             e => if !(e is .Unreachable { .. }) || std.sys.Clock.now() >= end { fail e }
         }
-        std.sys.Clock.sleep(std.time.nanos(PAUSE))
+        std.sys.Clock.sleep(std.time.nanos(link.PAUSE))
     }
     []
-}
-
-/// Starts connecting to a node without waiting for it.
-priv fn take_off(to: str, task: Task) -> Flight needs { std.sys.Clock, std.sys.Net } fails { WireError } {
-    let addr = try { std.sys.SocketAddr.parse(to)? } catch { _ => fail refuse("addresses look like 10.0.0.1:7000") }
-    let start = try { std.sys.Net.connect_start(addr)? } catch { _ => fail broken("no connection to $to") }
-    let fd = match start { .Connected { fd } | .InProgress { fd } => fd }
-    Flight { fd, task, sent: false, end: std.sys.Clock.now() + CONNECT_LIMIT }
-}
-
-/// Sends the share once connected. Answers with the outcomes when they are back.
-priv fn Flight.go_on(mut f: Flight, key: [u8; 32], share: [u8], start: u32, count: u32, end: u64) -> Option<Vec<Outcome>>
-    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
-{
-    if !wait_ready(f.fd, if f.sent { std.os.POLLIN } else { std.os.POLLOUT }, 0)? {
-        if std.sys.Clock.now() >= end { fail broken("timed out") }
-        return .None
-    }
-    let limit = std.sys.Clock.now() + CONNECT_LIMIT
-    if f.sent {
-        let fields = Fields.new(read_answer(f.fd, key, limit)?)
-        return .Some(fields.outcomes(start, count)?)
-    }
-    try { std.sys.Net.connect_finish(f.fd)? } catch { _ => fail broken("no connection") }
-    send_kind(f.fd, key, SHARE, share, limit)?
-    f.sent = true
-    .None
 }
 
 /// Follows a swarm while it runs.
@@ -83,66 +49,27 @@ pub service Watcher { fn landed(node: str, outcomes: Vec<Outcome>); }
 
 pub layer Watcher.Nobody: Watcher { fn landed(node: str, outcomes: Vec<Outcome>) {} }
 
-/// Runs a swarm on every node. Each has a few shares queued, so faster nodes do more. A share
-/// whose node fails, or is the last one still busy, goes to another.
+/// Runs a swarm on every node.
 pub fn spread(key: [u8; 32], o: Origin, s: Swarm) -> Spread
-    needs { Watcher, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { WireError }
+    needs { Watcher, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { link.WireError }
 {
-    let p = Plan.new(o.nodes, s.count)
-    // When each node last answered. It works through its queue in order, so only the gap counts.
-    let heard: Vec<u64> = Vec.filled(o.nodes.len(), 0u64)
-    let flights: Vec<Flight> = Vec.new()
-    defer { flights.drain_with({ move f: Flight => match f { Flight { fd, .. } => std.sys.Net.close_quiet(move fd) } }) }
+    let done = link.spread<Vec<Outcome>>(key, o.nodes, s.count, MAX_SHARE, SHARE,
+        |at: u32, count: u32| -> Vec<u8> { request(o, s, s.start + at, count) },
+        |mut f: link.Fields, at: u32, count: u32| -> std.Result<Vec<Outcome>, link.WireError> {
+            try { .Ok(read_outcomes(mut f, s.start + at, count)?) } catch { e => .Err(e) }
+        },
+        |node: str, some: Vec<Outcome>| -> () { Watcher.landed(node, some) },
+        |_: u32, _: u32| -> bool { false }, || -> Option<Option<Vec<Outcome>>> { .None })?
     let outcomes: Vec<Outcome> = []
-    while !p.done() {
-        while p.next(std.sys.Clock.now()) is .Some(task) {
-            try { flights.push(take_off(p.workers[task.node].at, task)?) } catch { e => p.fault(task, e) }
-        }
-        if p.stuck() { fail broken("no nodes are left") }
-        let i = 0u64
-        let moved = false
-        while i < flights.len() {
-            let task = flights[i].task
-            let (at, count) = p.range(task.share)
-            let end = if flights[i].sent { std.num.max(flights[i].end, heard[task.node] + SHARE_TIMEOUT) } else { flights[i].end }
-            let was = flights[i].sent
-            let failure: Option<WireError> = .None
-            let got: Option<Vec<Outcome>> = try { flights[i].go_on(key, request(o, s, s.start + at, count)[..], s.start + at, count, end)? } catch { e => { failure = .Some(e); .None } }
-            if flights[i].sent && !was { flights[i].end = std.sys.Clock.now() + SHARE_TIMEOUT; moved = true }
-            if failure is .Some(e) {
-                p.fault(task, e)
-                close_at(mut flights, i)
-            } else if got is .Some(some) {
-                heard[task.node] = std.sys.Clock.now()
-                Watcher.landed(p.workers[task.node].at, some)
-                for one in some { outcomes.push(one) }
-                p.landed(task)
-                // Another node may have the same share. Closing its connection calls it off.
-                let k = 0u64
-                while k < flights.len() { if flights[k].task.share == task.share { close_at(mut flights, k) } else { k += 1 } }
-                i = 0
-            } else { i += 1; continue }
-            moved = true
-        }
-        if !moved { std.sys.Clock.sleep(std.time.nanos(500000)) }
-    }
-    outcomes.sort_by(|a: Outcome, b: Outcome| -> std.Ordering { std.Ord.cmp(a.future, b.future) })
-    Spread { outcomes, workers: p.workers.clone() }
-}
-
-priv fn Plan.fault(mut p: Plan, task: Task, e: WireError) needs { std.sys.Clock, std.sys.Stdio } {
-    if p.failed(task, std.sys.Clock.now()) { note("lost ${p.workers[task.node].at}: ${e.text()}") }
-}
-
-priv fn close_at(mut flights: Vec<Flight>, i: u64) needs { std.sys.Net } {
-    if flights.try_remove(i) is .Some(f) { match f { Flight { fd, .. } => std.sys.Net.close_quiet(move fd) } }
+    for part in done.parts { for one in part { outcomes.push(one) } }
+    Spread { outcomes, workers: done.workers.clone() }
 }
 
 /// Runs one future on `node` and answers with a digest of the whole machine, and its output.
 pub fn replay_on(key: [u8; 32], o: Origin, s: Swarm, node: str, future: u32) -> ([u8; 32], str)
-    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError }
 {
-    let f = Fields.new(call_again(key, node, REPLAY, request(o, s, future, 1)[..], COMMAND_TIMEOUT)?)
+    let f = link.Fields.new(call_again(key, node, REPLAY, request(o, s, future, 1)[..], COMMAND_TIMEOUT)?)
     let digest = f.hash()?
     (digest, std.text.from_utf8_lossy(f.rest()[..]))
 }
@@ -152,21 +79,21 @@ pub struct Scene { pub moment: Moment, pub digest: [u8; 32], pub text: str }
 
 /// Replays one future on `node` up to guest time `until`.
 pub fn inspect_on(key: [u8; 32], o: Origin, s: Swarm, node: str, future: u32, until: u64) -> Scene
-    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError }
 {
     let body = request(o, s, future, 1)
-    put_u64(mut body, until)
-    let f = Fields.new(call(key, node, INSPECT, body[..], COMMAND_TIMEOUT)?)
+    link.put_u64(mut body, until)
+    let f = link.Fields.new(link.call(key, node, INSPECT, body[..], COMMAND_TIMEOUT)?)
     let digest = f.hash()?
-    let moment = f.moment()?
+    let moment = read_moment(mut f)?
     Scene { moment, digest, text: std.text.from_utf8_lossy(f.rest()[..]) }
 }
 
 /// The live nodes, as `node` knows them.
 pub fn nodes_from(key: [u8; 32], node: str) -> Vec<str>
-    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError }
 {
-    let f = Fields.new(call(key, node, NODES, [], LOOK_TIMEOUT)?)
+    let f = link.Fields.new(link.call(key, node, NODES, [], LOOK_TIMEOUT)?)
     let nodes: Vec<str> = []
     while f.peek() is .Some(_) { nodes.push(f.text()?) }
     nodes

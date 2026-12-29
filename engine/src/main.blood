@@ -139,7 +139,7 @@ priv fn report(outcomes: Vec<Outcome>, ms: u64) -> u8 needs { std.sys.Stdio } {
 
 /// Runs a swarm across all nodes, then replays the first failure on each of them.
 priv fn fork_machine(key: [u8; 32], node: str, name: str, s: Swarm) -> u8
-    needs { std.os.Libc, std.sys.Host } fails { WireError }
+    needs { std.os.Libc, std.sys.Host } fails { link.WireError }
 {
     let begin = std.sys.Clock.now()
     let origin = freeze_on(key, node, name)?
@@ -219,40 +219,33 @@ priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
     2
 }
 
-/// Without a token everyone uses the same well-known key, and `listen` allows only this computer.
-priv fn read_key(role: Role, token_file: Option<str>) -> [u8; 32] needs { std.sys.Fs } fails { std.sys.IoError, WireError } {
-    let secret: Vec<u8> = match token_file { .Some(path) => std.sys.Fs.read(path)?, .None => return role_key(role, []) }
-    if secret.len() < 16 { fail refuse("a token file needs at least 16 bytes") }
-    role_key(role, secret[..])
-}
-
 priv fn ask(node: str, token_file: Option<str>, kind: u8, body: [u8]) -> u8
-    needs { std.os.Libc, std.sys.Host } fails { std.sys.IoError, WireError }
+    needs { std.os.Libc, std.sys.Host } fails { std.sys.IoError, link.WireError }
 {
-    let reply = call(read_key(.User, token_file)?, node, kind, body, COMMAND_TIMEOUT)?
+    let reply = link.call(link.read_key(.User, token_file)?, node, kind, body, COMMAND_TIMEOUT)?
     std.sys.Stdio.write_out(std.text.from_utf8_lossy(reply[..]))?
     0
 }
 
 priv fn named(name: str) -> Vec<u8> {
     let body: Vec<u8> = []
-    put_blob(mut body, name)
+    link.put_blob(mut body, name)
     body
 }
 
 priv fn run(move args: Cli) -> u8
     needs { Guest, Uptime, std.os.Libc, std.sys.Host, std.sys.Random, std.tasks.Tasks }
-    fails { EngineError, WireError, std.sys.IoError, std.os.Errno }
+    fails { EngineError, link.WireError, std.sys.IoError, std.os.Errno }
 {
     match args {
         .Swarm { kernel, app, before, after, pass, futures, start, spacing, hold, replay, times } =>
             run_swarm(SwarmArgs { kernel, app, before, after, pass, futures, start, spacing, hold, replay, times })?
         .Directory { listen: at, state, node_token_file } => {
-            let keys = Keys { peer: read_key(.Peer, node_token_file)?, user: .None }
+            let keys = link.Keys { peer: link.read_key(.Peer, node_token_file)?, user: .None }
             let held = lock_state(state)?
             defer { std.sys.close_quiet(move held) }
             let d = Directory.open(state, Uptime.now())?
-            let fd = listen(at, node_token_file is .None)?
+            let fd = link.listen(at, node_token_file is .None)?
             defer { std.sys.Net.close_quiet(move fd) }
             say("directory listening on $at")
             d.serve(fd, keys)?
@@ -260,12 +253,12 @@ priv fn run(move args: Cli) -> u8
         }
         .Node { listen: at, directory, advertise, node_token_file, user_token_file } => {
             let open = node_token_file is .None || user_token_file is .None
-            let keys = Keys { peer: read_key(.Peer, node_token_file)?, user: .Some(read_key(.User, user_token_file)?) }
-            if !open && keys.user == .Some(read_key(.User, node_token_file)?) { fail refuse("nodes and users need different tokens") }
+            let keys = link.Keys { peer: link.read_key(.Peer, node_token_file)?, user: .Some(link.read_key(.User, user_token_file)?) }
+            if !open && keys.user == .Some(link.read_key(.User, node_token_file)?) { fail link.refuse("nodes and users need different tokens") }
             // Machine bytes follow this program's own layout, so only an identical program may load them.
             let build = std.hash.blake3(std.sys.Fs.read("/proc/self/exe")?[..])
             let n = Node.new(std.bytes.load_u64_le(std.sys.Random.bytes(8)?[..], 0), build)
-            let fd = listen(at, open)?
+            let fd = link.listen(at, open)?
             defer { std.sys.Net.close_quiet(move fd) }
             say("node listening on $at, build ${std.enc.hex_32(build)}")
             provide { Tcp(keys.peer, directory, advertise ?? at) } { n.serve(fd, keys)? }
@@ -273,27 +266,27 @@ priv fn run(move args: Cli) -> u8
         }
         .Start { node, kernel, app, name, token_file } => {
             let body = named(name)
-            put_blob(mut body, std.sys.Fs.read(kernel)?[..])
-            put_blob(mut body, std.sys.Fs.read(app)?[..])
+            link.put_blob(mut body, std.sys.Fs.read(kernel)?[..])
+            link.put_blob(mut body, std.sys.Fs.read(app)?[..])
             ask(node, token_file, START, body[..])?
         }
         .Type { node, name, text, enter, token_file } => {
             let body = named(name)
-            put_blob(mut body, if enter { "$text\r" } else { text })
+            link.put_blob(mut body, if enter { "$text\r" } else { text })
             ask(node, token_file, TYPE, body[..])?
         }
         .Console { node, name, token_file } => ask(node, token_file, CONSOLE, named(name)[..])?
         .Move { node, name, to, token_file } => {
             let body = named(name)
-            put_blob(mut body, to)
+            link.put_blob(mut body, to)
             ask(node, token_file, MOVE, body[..])?
         }
         .Fork { node, name, after, pass, futures, start, spacing, token_file } =>
-            fork_machine(read_key(.User, token_file)?, node, name, Swarm { start, count: futures, spacing, keys: "$after\r", pass })?
+            fork_machine(link.read_key(.User, token_file)?, node, name, Swarm { start, count: futures, spacing, keys: "$after\r", pass })?
         .Wall { node, listen: at, kernel, app, fixed, token_file } => {
-            let key = read_key(.User, token_file)?
+            let key = link.read_key(.User, token_file)?
             let images = Images { kernel: std.sys.Fs.read(kernel)?, buggy: std.sys.Fs.read(app)?, fixed: std.sys.Fs.read(fixed)? }
-            let fd = listen(at, true)?
+            let fd = link.listen(at, true)?
             defer { std.sys.Net.close_quiet(move fd) }
             let secret = std.enc.hex_str(std.sys.Random.bytes(16)?[..])
             say("open http://$at/#$secret")
@@ -311,9 +304,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
             EngineError.NoMemory => complain("out of memory or file handles")
             EngineError.BadImage => complain("the kernel or app did not boot to an idle shell")
             EngineError.InputRefused => complain("the guest stopped accepting input")
-            WireError.Malformed => complain(WireError.Malformed.text())
-            WireError.Unauthenticated => complain(WireError.Unauthenticated.text())
-            WireError.Unreachable { why } | WireError.Refused { why } => complain(why)
+            link.WireError.Malformed => complain(link.WireError.Malformed.text())
+            link.WireError.Unauthenticated => complain(link.WireError.Unauthenticated.text())
+            link.WireError.Unreachable { why } | link.WireError.Refused { why } => complain(why)
             std.os.Errno { code } => complain("system error $code")
             std.sys.IoError { kind, path } => complain("$kind $path")
         }
