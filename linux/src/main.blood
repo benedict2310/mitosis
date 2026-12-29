@@ -38,9 +38,9 @@ priv fn run(a: Args) -> u8
     let endings = lives.run(start)?
     let deaths = 0u32
     let death: Option<Ending> = .None
-    for e in endings { if !e.alive() && e.frames > a.before { deaths += 1; if death is .None { death = .Some(e) } } }
+    for e in endings { if !e.alive() { deaths += 1; if death is .None && e.frames > a.before { death = .Some(e) } } }
     say("$deaths of $LIVES careless players died, in ${since(t)} ms")?
-    let d = death ?? { say("nobody died")?; return 1 }
+    let d = death ?? { say("nobody died late enough to go back ${a.before} frames")?; return 1 }
 
     let (game, _) = Futures { style: .Careless, count: 1, frames: d.frames - a.before }.play(start, d.future)?
     let moment = try { game.freeze()? } catch { e => { game.stop(); fail e } }
