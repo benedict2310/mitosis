@@ -1,6 +1,7 @@
-namespace mitosis
+namespace link
 
 priv const MS: u64 = 1000000
+priv const SIZE: u32 = 250
 
 /// Hands out everything that may be handed out now.
 priv fn hand_out(mut p: Plan, now: u64) -> Vec<Task> {
@@ -10,7 +11,7 @@ priv fn hand_out(mut p: Plan, now: u64) -> Vec<Task> {
 }
 
 test "nodes get several shares each, evenly, and every future is in one share" {
-    let p = Plan.new(["a", "b"], 5100)
+    let p = Plan.new(["a", "b"], 5100, SIZE)
     let first = hand_out(mut p, 0)
     assert first.len() == 16
     assert first.filter({ t: Task => t.node == 0 }).len() == 8
@@ -18,7 +19,7 @@ test "nodes get several shares each, evenly, and every future is in one share" {
     while !p.done() {
         let t = first.pop() ?? break
         let (at, count) = p.range(t.share)
-        assert at == t.share.to_u32() * MAX_SHARE
+        assert at == t.share.to_u32() * SIZE
         seen += count
         p.landed(t)
         for more in hand_out(mut p, 0) { if first.find_index({ o: Task => o.share == more.share }) is .None { first.push(more) } }
@@ -28,7 +29,7 @@ test "nodes get several shares each, evenly, and every future is in one share" {
 }
 
 test "an idle node takes over what a silent one has, so the swarm still ends" {
-    let p = Plan.new(["silent", "b"], 2500)
+    let p = Plan.new(["silent", "b"], 2500, SIZE)
     let work = hand_out(mut p, 0).filter({ t: Task => t.node == 1 })
     while !p.done() {
         assert work.len() > 0
@@ -40,7 +41,7 @@ test "an idle node takes over what a silent one has, so the swarm still ends" {
 }
 
 test "a share that two silent nodes have goes to a third" {
-    let p = Plan.new(["silent", "silent too", "c"], 250)
+    let p = Plan.new(["silent", "silent too", "c"], 250, SIZE)
     let first = hand_out(mut p, 0)
     assert first.len() == 3
     for t in first { if t.node == 2 { p.landed(t) } }
@@ -48,7 +49,7 @@ test "a share that two silent nodes have goes to a third" {
 }
 
 test "a node given up can still answer for a share it has" {
-    let p = Plan.new(["a"], 500)
+    let p = Plan.new(["a"], 500, SIZE)
     let sent = hand_out(mut p, 0)
     let now = 0u64
     for _ in 0..4u8 {
@@ -63,7 +64,7 @@ test "a node given up can still answer for a share it has" {
 }
 
 test "one lost link counts once, and a node that keeps failing is given up" {
-    let p = Plan.new(["a"], 1000)
+    let p = Plan.new(["a"], 1000, SIZE)
     let now = 0u64
     let given_up = false
     for round in 1..=4u32 {
@@ -79,7 +80,7 @@ test "one lost link counts once, and a node that keeps failing is given up" {
 }
 
 test "a node that answers again starts with a clean slate" {
-    let p = Plan.new(["a"], 5000)
+    let p = Plan.new(["a"], 5000, SIZE)
     let now = 0u64
     for _ in 0..10u8 {
         let sent = hand_out(mut p, now)

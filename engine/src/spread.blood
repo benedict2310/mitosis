@@ -5,13 +5,13 @@ priv const SHARE_TIMEOUT: u64 = 180000000000
 priv const CONNECT_LIMIT: u64 = 5000000000
 
 /// A share on its way to a node, or being run by it. `end` holds until it is `sent`.
-priv linear struct Flight { priv fd: std.os.Fd, priv task: Task, priv sent: bool, priv end: u64 }
+priv linear struct Flight { priv fd: std.os.Fd, priv task: link.Task, priv sent: bool, priv end: u64 }
 
 /// Where a frozen machine is, and the nodes that can fork it.
 pub struct Origin { pub image: [u8; 32], pub source: str, pub nodes: Vec<str> }
 
 /// What a swarm did, and which nodes did it.
-pub struct Spread { pub outcomes: Vec<Outcome>, pub workers: Vec<Worker> }
+pub struct Spread { pub outcomes: Vec<Outcome>, pub workers: Vec<link.Worker> }
 
 priv fn request(o: Origin, s: Swarm, start: u32, count: u32) -> Vec<u8> {
     let share = Share { image: o.image, source: o.source.clone(), swarm: Swarm { start, count, spacing: s.spacing, keys: s.keys.clone(), pass: s.pass.clone() } }
@@ -46,13 +46,13 @@ priv fn call_again(key: [u8; 32], to: str, kind: u8, body: [u8], timeout: u64) -
         try { return link.call(key, to, kind, body, timeout)? } catch {
             e => if !(e is .Unreachable { .. }) || std.sys.Clock.now() >= end { fail e }
         }
-        std.sys.Clock.sleep(std.time.nanos(PAUSE))
+        std.sys.Clock.sleep(std.time.nanos(link.PAUSE))
     }
     []
 }
 
 /// Starts connecting to a node without waiting for it.
-priv fn take_off(to: str, task: Task) -> Flight needs { std.sys.Clock, std.sys.Net } fails { link.WireError } {
+priv fn take_off(to: str, task: link.Task) -> Flight needs { std.sys.Clock, std.sys.Net } fails { link.WireError } {
     let addr = try { std.sys.SocketAddr.parse(to)? } catch { _ => fail link.refuse("addresses look like 10.0.0.1:7000") }
     let start = try { std.sys.Net.connect_start(addr)? } catch { _ => fail link.broken("no connection to $to") }
     let fd = match start { .Connected { fd } | .InProgress { fd } => fd }
@@ -88,7 +88,7 @@ pub layer Watcher.Nobody: Watcher { fn landed(node: str, outcomes: Vec<Outcome>)
 pub fn spread(key: [u8; 32], o: Origin, s: Swarm) -> Spread
     needs { Watcher, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { link.WireError }
 {
-    let p = Plan.new(o.nodes, s.count)
+    let p = link.Plan.new(o.nodes, s.count, MAX_SHARE)
     // When each node last answered. It works through its queue in order, so only the gap counts.
     let heard: Vec<u64> = Vec.filled(o.nodes.len(), 0u64)
     let flights: Vec<Flight> = Vec.new()
@@ -96,7 +96,7 @@ pub fn spread(key: [u8; 32], o: Origin, s: Swarm) -> Spread
     let outcomes: Vec<Outcome> = []
     while !p.done() {
         while p.next(std.sys.Clock.now()) is .Some(task) {
-            try { flights.push(take_off(p.workers[task.node].at, task)?) } catch { e => p.fault(task, e) }
+            try { flights.push(take_off(p.workers[task.node].at, task)?) } catch { e => fault(mut p, task, e) }
         }
         if p.stuck() { fail link.broken("no nodes are left") }
         let i = 0u64
@@ -110,7 +110,7 @@ pub fn spread(key: [u8; 32], o: Origin, s: Swarm) -> Spread
             let got: Option<Vec<Outcome>> = try { flights[i].go_on(key, request(o, s, s.start + at, count)[..], s.start + at, count, end)? } catch { e => { failure = .Some(e); .None } }
             if flights[i].sent && !was { flights[i].end = std.sys.Clock.now() + SHARE_TIMEOUT; moved = true }
             if failure is .Some(e) {
-                p.fault(task, e)
+                fault(mut p, task, e)
                 close_at(mut flights, i)
             } else if got is .Some(some) {
                 heard[task.node] = std.sys.Clock.now()
@@ -130,7 +130,7 @@ pub fn spread(key: [u8; 32], o: Origin, s: Swarm) -> Spread
     Spread { outcomes, workers: p.workers.clone() }
 }
 
-priv fn Plan.fault(mut p: Plan, task: Task, e: link.WireError) needs { std.sys.Clock, std.sys.Stdio } {
+priv fn fault(mut p: link.Plan, task: link.Task, e: link.WireError) needs { std.sys.Clock, std.sys.Stdio } {
     if p.failed(task, std.sys.Clock.now()) { link.note("lost ${p.workers[task.node].at}: ${e.text()}") }
 }
 
