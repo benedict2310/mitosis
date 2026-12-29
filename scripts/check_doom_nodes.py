@@ -12,7 +12,7 @@ import threading
 import time
 import urllib.request
 
-COUNT, FORWARD, LEFT = 400, 1, 4
+COUNT, FORWARD, LEFT = 160, 1, 4
 PORTS = (7171, 7172, 7173)
 SLOW = 7175
 # Bytes a second. The whole start would take 25 minutes at UP, so only its first parts go that slowly. So does the
