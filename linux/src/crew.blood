@@ -18,11 +18,15 @@ priv fn Crew.send(c: Crew, node: str, kind: u8, body: [u8]) needs { std.os.Libc,
     let _ = link.call(c.key, node, kind, body, SEND + link.transfer_time(body.len()))?
 }
 
-/// Gives `node` the start of the level, unless it has it.
-priv fn Crew.equip(c: Crew, node: str) needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError } {
-    if link.call(c.key, node, HOLDS, c.id, LOOK)?[..].eq([1]) { return }
+priv fn Crew.holds(c: Crew, node: str) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError } {
+    link.call(c.key, node, HOLDS, c.id, LOOK)?[..].eq([1])
+}
+
+/// Gives `node` the start of the level, unless it has it or the game stops.
+priv fn Crew.equip(c: Crew, node: str, stop: std.sync.Atomic<bool>) needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError } {
+    if c.holds(node)? { return }
     let at = 0u64
-    while at < c.start.len() {
+    while at < c.start.len() && !stop.load(.Acquire) {
         let end = std.num.min(at + PART, c.start.len())
         let body: Vec<u8> = Vec.with_capacity(48 + end - at)
         body.push_bytes(c.id)
@@ -34,19 +38,38 @@ priv fn Crew.equip(c: Crew, node: str) needs { std.os.Libc, std.sys.Clock, std.s
     }
 }
 
-/// Gives every node the start of the level. Without this the first fork has to wait for it.
-pub fn Crew.prepare(c: Crew) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
-    let _ = c.ready(.None)
+/// Keeps `node` supplied with the start of the level until the game stops, even if it restarts.
+priv fn Crew.supply(c: Crew, node: str, stop: std.sync.Atomic<bool>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio }
+{
+    let last = ""
+    while !stop.load(.Acquire) {
+        let state = try { c.equip(node, stop)?; "is ready" } catch { e => "cannot help: ${e.text()}" }
+        if state != last && !stop.load(.Acquire) { link.note("$node $state") }
+        last = state
+        std.sys.Clock.sleep(std.time.nanos(LOOK))
+    }
 }
 
-/// The nodes that hold the start, and `moment` if there is one: its digest and its changes.
-priv fn Crew.ready(c: Crew, moment: Option<Vec<u8>>) -> Vec<str>
+/// Supplies all nodes until the game stops. Nobody waits for a slow one.
+pub fn Crew.supply_all(c: Crew, stop: std.sync.Atomic<bool>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks }
+{
+    scope {
+        let supplies: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(c.nodes.len())
+        for i in 0..c.nodes.len() { supplies.push_linear(fork { c.supply(c.nodes[i], stop) }) }
+        for s in move supplies { s.join_ok() }
+    }
+}
+
+/// The nodes that hold the start and now also `moment`: its digest and its changes.
+priv fn Crew.ready(c: Crew, moment: Vec<u8>) -> Vec<str>
     needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks }
 {
     let good = std.tasks.par_map_dynamic(c.nodes[..], 1, { node: str =>
         try {
-            c.equip(node)?
-            if moment is .Some(m) { c.send(node, MOMENT, m[..])? }
+            if !c.holds(node)? { fail link.refuse("it does not have the level yet") }
+            c.send(node, MOMENT, moment[..])?
             true
         } catch { e => { link.note("$node cannot help: ${e.text()}"); false } }
     })
@@ -65,7 +88,7 @@ pub fn Crew.films(c: Crew, start: Frozen, moment: Frozen, f: Futures) -> (Vec<Fi
     body.push_bytes(c.id)
     body.push_bytes(id)
     body.push_bytes(changes[..])
-    let nodes = c.ready(.Some(body))
+    let nodes = c.ready(body)
     if nodes.len() == 0 { fail link.broken("no nodes are left") }
     let done = link.spread<Vec<Film>>(c.key, nodes, f.count, FILM_SHARE, FILMS,
         |at: u32, count: u32| -> Vec<u8> {

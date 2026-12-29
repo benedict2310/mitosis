@@ -90,13 +90,21 @@ with tempfile.NamedTemporaryFile("w") as token:
             print(f"{count} futures on {reel['nodes']} nodes in {reel['ms']} ms, {sum(f['lived'] for f in reel['films'])} lived", flush=True)
             return reel
 
+        def fork_on(nodes, count=COUNT):
+            """Forks until as many nodes have the level and help."""
+            until = time.time() + 150
+            while (reel := fork(count))["nodes"] != nodes:
+                assert time.time() < until, "the nodes never got the level"
+                time.sleep(1)
+            return reel
+
         settled()
         while not (state := play(FORWARD | (LEFT if play()["played"] // 35 % 3 == 0 else 0), True))["dead"] and state["played"] < 500:
             time.sleep(0.01)
         play()
 
-        first = fork()
-        assert first["nodes"] == 3 and [f["future"] for f in first["films"]] == list(range(COUNT))
+        first = fork_on(3)
+        assert [f["future"] for f in first["films"]] == list(range(COUNT))
         threading.Timer(first["ms"] / 2000, nodes[1].kill).start()
         second = fork()
         assert second["nodes"] in (2, 3) and second["films"] == first["films"], "a lost node changed the futures"
@@ -106,16 +114,15 @@ with tempfile.NamedTemporaryFile("w") as token:
         third = fork()
         assert third["nodes"] == 0 and third["films"] == first["films"], "nodes and this computer disagree"
         nodes.append(subprocess.Popen([sys.argv[1], "node", "--listen", f"127.0.0.1:{PORTS[0]}", *key]))
-        time.sleep(1)
-        fourth = fork()
-        assert fourth["nodes"] == 1 and fourth["films"] == first["films"], "a node that came back is not used"
+        fourth = fork_on(1)
+        assert fourth["films"] == first["films"], "a node that came back changed the futures"
         nodes[-1].kill()
         nodes[-1].wait()
         nodes.append(subprocess.Popen([sys.argv[1], "node", "--listen", f"127.0.0.1:{SLOW + 1}", *key]))
         threading.Thread(target=slow_link, args=(SLOW + 1,), daemon=True).start()
-        time.sleep(1)
-        slow = fork(40)
-        assert slow["nodes"] == 1 and slow["films"] == first["films"][:40], "a node on a slow link was given up"
+        assert fork(40)["nodes"] == 0, "a fork waited for a slow node to get the level"
+        slow = fork_on(1, 40)
+        assert slow["films"] == first["films"][:40], "a node on a slow link changed the futures"
         if slow["winner"] is not None:
             send("take", {"future": slow["winner"]})
             settled()

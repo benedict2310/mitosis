@@ -169,8 +169,11 @@ priv fn boot_and_play(kernel: [u8], initrd: [u8], key: [u8; 32], nodes: Vec<str>
     first.stop()
     defer { start.close() }
     let crew = Crew.new(key, nodes, start)?
-    crew.prepare()
-    run_game(start, crew, stop)?
+    scope {
+        let supplies = fork { crew.supply_all(stop) }
+        defer { stop.store(true, .Release); supplies.join_ok() }
+        run_game(start, crew, stop)?
+    }
 }
 
 pub struct BadListen { pub why: str }

@@ -133,7 +133,7 @@ Start a node on each computer with `/dev/kvm`, and name them all when you start 
     --nodes 10.0.0.1:7170,10.0.0.2:7170 --token-file secret
 ```
 
-Each node gets the whole machine once, about 94 MB. After that a fork sends only the pages that changed since the start of the level, about 0.8 MB. The futures of a node that fails go to the others, and with no nodes left the game plays them itself. `scripts/check_doom_nodes.py` checks that all of these end the same.
+Each node gets the whole machine once, about 94 MB, in the background. Until it has it, forks do without that node. After that a fork sends only the pages that changed since the start of the level, about 0.8 MB. The futures of a node that fails go to the others, and with no nodes left the game plays them itself. `scripts/check_doom_nodes.py` checks that all of these end the same.
 
 This has only run with all nodes on one computer, so it is not known how much faster more computers make it. The game itself stays on the computer that started it: a running Linux machine cannot move yet.
 
