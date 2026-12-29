@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Plays the Doom multiverse through the page's own requests: play until death, go back, fork, and
-carry on from a future that lived. Usage: check_doom.py path/to/linux"""
+"""Plays the Doom multiverse through the page's own requests: play, go back, fork, and carry on from
+a future that lived. Usage: check_doom.py path/to/linux"""
 import json
 import re
 import struct
@@ -48,24 +48,26 @@ try:
     except urllib.error.HTTPError as e:
         assert e.code == 401
 
-    begin = settled()
-    start, frames = time.time(), begin["played"]
-    # Runs into the first rooms, turning now and then, until something kills the player.
-    while not (state := play(FORWARD | (LEFT if int(time.time()) % 3 == 0 else 0), True)[0])["dead"]:
-        assert time.time() - start < 240, "the player never died"
+    settled()
+    # Runs into the first rooms for 20 seconds, or until something kills the player.
+    start, state = time.time(), play()[0]
+    while not state["dead"] and state["played"] < 20 * 35:
+        assert time.time() - start < 60, "the game is too slow"
+        state = play(FORWARD | (LEFT if state["played"] // 35 % 3 == 0 else 0), True)[0]
         time.sleep(0.01)
-    speed = (state["played"] - frames) / (time.time() - start)
+    speed = state["played"] / (time.time() - start)
     assert 30 < speed < 36, f"the game ran at {speed:.1f} frames a second"
-    print(f"died after {state['played']} frames, at {speed:.1f} frames a second")
+    print(f"{'died' if state['dead'] else 'alive'} after {state['played']} frames, at {speed:.1f} frames a second", flush=True)
 
     for back in (70, 105, 175, 350):
         begun = time.time()
         send("fork", {"back": back, "count": COUNT})
-        id = settled()["reel"]
+        state = settled()
+        id = state["reel"]
         reel = json.loads(send("reel", {"id": id}))
         assert len(reel["films"]) == COUNT
         lived = [f for f in reel["films"] if f["lived"]]
-        print(f"{back} frames back: {len(lived)} of {COUNT} lived, {reel['ms']} ms, {time.time() - begun:.1f} s in all")
+        print(f"{back} frames back: {len(lived)} of {COUNT} lived, {reel['ms']} ms, {time.time() - begun:.1f} s in all", flush=True)
         for step in (0, 10):
             tiles = send("tiles", {"id": id, "step": step})
             longer = sum(1 for f in reel["films"] if f["frames"] > step * reel["step"])
@@ -76,12 +78,11 @@ try:
         sys.exit("nobody lived")
 
     best = next(f for f in reel["films"] if f["future"] == reel["winner"])
-    dead = next((f for f in reel["films"] if not f["lived"]), None)
-    if dead:
-        send("take", {"future": dead["future"]})
-        while (refused := play()[0])["phase"] != "playing":
-            time.sleep(0.02)
-        assert refused["error"] == "no such living future"
+    dead = next((f["future"] for f in reel["films"] if not f["lived"]), COUNT)
+    send("take", {"future": dead})
+    while (refused := play()[0])["phase"] != "playing":
+        time.sleep(0.02)
+    assert refused["error"] == "no such living future"
     send("take", {"future": best["future"]})
     after, picture = (settled(), play()[1])
     assert (after["health"], after["kills"], after["dead"]) == (best["health"], best["kills"], False)
