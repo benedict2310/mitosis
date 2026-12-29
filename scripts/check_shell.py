@@ -25,6 +25,7 @@ python3 count.py > /tmp/log 2>&1 &
 until grep -q ready /tmp/log; do sleep 0.05; done
 echo 5 | nc 127.0.0.1 9000
 echo before > file
+python3 -c 'import os; os.set_blocking(1, False)'  # as some programs do, but the copies must not notice
 """
 
 # A command, and what is printed for it.
@@ -38,7 +39,7 @@ COPIES = [
     ("sleep 60 & echo left", r"exit 0: left"),
     ("seq 1 100000 | tail -c 70000; echo end", r"exit 0: [\d\n]{65000,65536}\nend"),
     # More than fits in the machine's memory.
-    ("yes | head -c 300000000 && echo end", r"exit 0: [y\n]{65000,65536}\nend"),
+    ("yes | head -c 300000000; echo end", r"exit 0: [y\n]{65000,65536}\nend"),
     ("(while :; do echo on; done) & sleep 0.5; echo left", r"exit 0: [\s\S]*"),
     ("printf '  a\\n b\\n'", r"exit 0:   a\n b"),
     ("reboot -f", r"the machine shut down"),

@@ -89,8 +89,13 @@ static void run(struct desk *desk, char *text) {
         sigset_t none;
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
-        dup2(output[1], 1);
-        dup2(output[1], 2);
+        /* Opened anew, because a program can make its output non-blocking for all that share it. */
+        char path[32];
+        snprintf(path, sizeof path, "/proc/self/fd/%d", output[1]);
+        int out = open(path, O_WRONLY);
+        dup2(out, 1);
+        dup2(out, 2);
+        if (out > 2) close(out);
         execl("/bin/sh", "sh", "-c", command, (char *)NULL);
         _exit(127);
     }
