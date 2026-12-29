@@ -13,10 +13,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "d_loop.h"
 #include "doomgeneric.h"
 #include "doomkeys.h"
 #include "doomstat.h"
 #include "i_video.h"
+#include "s_sound.h"
+
+void D_Display(void);
 
 #define PAGE 4096
 #define SCREEN (DOOMGENERIC_RESX * DOOMGENERIC_RESY)
@@ -30,7 +34,8 @@ struct desk {
     uint32_t magic, frame, keys, playing, dead;
     int32_t health, armor, bullets, kills, monsters, x, y;
     uint32_t angle;
-    uint32_t unused[3];
+    uint32_t unseen; /* the host will not look at the next picture */
+    uint32_t unused[2];
     uint64_t pages[PICTURE_PAGES]; /* physical pages: the screen, then its palette */
 };
 
@@ -119,5 +124,15 @@ int main(void) {
     if (mount("proc", "/proc", "proc", 0, 0) != 0) return 1;
     char *args[] = {"doom", "-iwad", "/doom1.wad", "-warp", "1", "1", "-skill", "4", "-nosound", 0};
     doomgeneric_Create(9, args);
-    for (;;) doomgeneric_Tick();
+    for (;;) {
+        /* `doomgeneric_Tick`, except that it draws only what is seen: drawing is most of the work. */
+        I_StartFrame();
+        TryRunTics();
+        S_UpdateSounds(players[consoleplayer].mo);
+        /* A new level is always drawn, because its opening effect takes game time. */
+        if (desk->unseen && players[consoleplayer].playerstate != PST_DEAD && gamestate == wipegamestate)
+            DG_DrawFrame();
+        else
+            D_Display();
+    }
 }

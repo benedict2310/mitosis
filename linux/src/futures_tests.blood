@@ -83,6 +83,42 @@ test "a later moment is packed as its changed pages, including one that became e
     }
 }
 
+/// An image of a kernel that counts in memory at 0x300000, and tells port 0x80 each time.
+priv fn counter() -> Vec<u8> {
+    let b = chatterbox()
+    let code: [u8; 11] = [0xfe, 0x04, 0x25, 0, 0, 0x30, 0, 0xe6, 0x80, 0xeb, 0xf5] // inc byte [0x300000]; out 0x80, al; jmp back
+    std.bytes.store_u64_le_slice(mut b[..], 96, 11)
+    b.truncate(120)
+    b.push_bytes(code)
+    b
+}
+
+test "a machine that is used again starts from the same memory" {
+    provide { Kvm } {
+        if Kvm.open() != 0 { return }
+        let first = Machine.boot(counter()[..], [])?
+        defer { first.stop() }
+        first.limit(5000)
+        let _ = first.run()?
+        let c = first.freeze()?
+        defer { c.close() }
+        for _ in 0..3u32 {
+            let m = c.fork()?
+            defer { m.stop() }
+            let out: [u8; 1] = [0; 1]
+            m.read(0x300000, mut out)?
+            assert out[0] == 1
+            m.read(0x500000, mut out)?
+            assert out[0] == 0
+            m.limit(5000)
+            for _ in 0..4u32 { let _ = m.run()? }
+            m.read(0x300000, mut out)?
+            assert out[0] == 5
+            m.write(0x500000, [9])?
+        }
+    }
+}
+
 /// An image of a kernel that writes to port 0x80 forever.
 priv fn chatterbox() -> Vec<u8> {
     let b: Vec<u8> = Vec.filled(124, 0)

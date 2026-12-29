@@ -70,8 +70,15 @@ priv fn look(m: Machine, desk: u64) -> Player needs { Kvm } fails { MachineError
 }
 
 /// Plays one frame with `keys` held down.
-pub fn Doom.play(mut d: Doom, keys: u32) needs { Kvm } fails { MachineError } {
+pub fn Doom.play(mut d: Doom, keys: u32) needs { Kvm } fails { MachineError } { d.step(keys, false)? }
+
+/// Like `play`, but far quicker, because Doom does not draw unless the player died: `picture` may
+/// hold an older screen.
+pub fn Doom.play_unseen(mut d: Doom, keys: u32) needs { Kvm } fails { MachineError } { d.step(keys, true)? }
+
+priv fn Doom.step(mut d: Doom, keys: u32, unseen: bool) needs { Kvm } fails { MachineError } {
     d.m.put_u32(d.desk + 8, keys)?
+    d.m.put_u32(d.desk + 52, if unseen { 1 } else { 0 })?
     d.m.limit(PATIENCE_MS)
     while d.m.run()?.port != FRAME_PORT {}
     d.player = look(d.m, d.desk)?

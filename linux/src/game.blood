@@ -12,7 +12,7 @@ priv struct Past { priv keys: Vec<u32>, priv players: Vec<Player> }
 priv fn Past.replay(p: Past, start: Frozen, length: u64) -> Doom needs { Kvm } fails { MachineError } {
     let d = start.fork()?
     let same = try {
-        for i in 0..length { d.play(p.keys[i])? }
+        for i in 0..length { if i + 1 == length { d.play(p.keys[i])? } else { d.play_unseen(p.keys[i])? } }
         length == 0 || d.player == p.players[length - 1]
     } catch { e => { d.stop(); fail e } }
     if !same { d.stop(); fail .Diverged }
@@ -71,7 +71,7 @@ priv fn Past.take(mut p: Past, start: Frozen, future: u32) -> Doom needs { Booth
     try {
         for frame in 0..ending.frames {
             let k = futures_of(1).style.keys(future, frame)
-            d.play(k)?
+            if frame + 1 == ending.frames { d.play(k)? } else { d.play_unseen(k)? }
             keys.push(k)
             players.push(d.player)
         }

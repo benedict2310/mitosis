@@ -103,7 +103,7 @@ This lets 200 careless players loose, goes back to two seconds before one of the
 
 ```text
 player 23 has 15 health, 70 frames before death
-2 of 200 futures lived, in 1926 ms
+2 of 200 futures lived, in 160 ms
 future 94 lived with 7 health and 1 more kills; played again it ended the same
 ```
 

@@ -87,8 +87,9 @@ priv fn Futures.try_film(f: Futures, from: Frozen, future: u32) -> std.Result<Fi
                 let over = frame == f.frames || d.player.dead
                 if over || frame % FILM_STEP == 0 { d.picture(mut picture[..])?; shrink(picture[..], mut tiles) }
                 if over { break }
-                d.play(f.style.keys(future, frame))?
+                let keys = f.style.keys(future, frame)
                 frame += 1
+                if frame == f.frames || frame % FILM_STEP == 0 { d.play(keys)? } else { d.play_unseen(keys)? }
             }
         } catch { e => { d.stop(); fail e } }
         let ending = Ending { future, frames: frame, player: d.player, screen: std.bytes.load_u64_le(std.hash.blake3(picture[..]), 0) }
@@ -102,7 +103,11 @@ pub fn Futures.play(f: Futures, from: Frozen, future: u32) -> (Doom, u32) needs 
     let d = from.fork()?
     let frame = 0u32
     try {
-        while frame < f.frames && !d.player.dead { d.play(f.style.keys(future, frame))?; frame += 1 }
+        while frame < f.frames && !d.player.dead {
+            let keys = f.style.keys(future, frame)
+            frame += 1
+            if frame == f.frames { d.play(keys)? } else { d.play_unseen(keys)? }
+        }
     } catch { e => { d.stop(); fail e } }
     (d, frame)
 }
