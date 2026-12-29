@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Plays the futures of one moment on three nodes, then with a node killed partway, then with no
-nodes left, then with one node on a slow link. Each time they must end the same. Usage: check_doom_nodes.py path/to/linux"""
+nodes left, then with a node that two games share, then with one node on a slow link. Each time they must end the same. Usage: check_doom_nodes.py path/to/linux"""
 import json
 import re
 import socket
@@ -61,11 +61,16 @@ with tempfile.NamedTemporaryFile("w") as token:
     token.flush()
     key = ["--token-file", token.name]
     nodes = [subprocess.Popen([sys.argv[1], "node", "--listen", f"127.0.0.1:{p}", *key]) for p in PORTS]
-    game = subprocess.Popen(
-        [sys.argv[1], "--kernel", "build/doom/vmlinux", "--initrd", "build/doom/initrd", "--listen", "127.0.0.1:7174",
-         "--nodes", ",".join(f"127.0.0.1:{p}" for p in (*PORTS, SLOW)), *key], stdout=subprocess.PIPE, text=True)
+    games = []
+
+    def start_game(port):
+        games.append(subprocess.Popen(
+            [sys.argv[1], "--kernel", "build/doom/vmlinux", "--initrd", "build/doom/initrd", "--listen", f"127.0.0.1:{port}",
+             "--nodes", ",".join(f"127.0.0.1:{p}" for p in (*PORTS, SLOW)), *key], stdout=subprocess.PIPE, text=True))
+        return next(m.groups() for line in games[-1].stdout if (m := re.match(r"open (.*)#(.*)$", line)))
+
     try:
-        url, secret = next(m.groups() for line in game.stdout if (m := re.match(r"open (.*)#(.*)$", line)))
+        url, secret = mine = start_game(7174)
 
         def send(what, body):
             request = urllib.request.Request(f"{url}api/{what}", json.dumps(body).encode(), {"Authorization": f"Bearer {secret}"})
@@ -116,6 +121,17 @@ with tempfile.NamedTemporaryFile("w") as token:
         nodes.append(subprocess.Popen([sys.argv[1], "node", "--listen", f"127.0.0.1:{PORTS[0]}", *key]))
         fourth = fork_on(1)
         assert fourth["films"] == first["films"], "a node that came back changed the futures"
+        url, secret = start_game(7177)
+        settled()
+        for _ in range(80):
+            play(0, True)
+        play()
+        fork_on(1)
+        for _ in range(3):
+            time.sleep(1)
+            url, secret = mine
+            assert fork()["nodes"] == 1, "another game took the node away"
+        games[-1].kill()
         nodes[-1].kill()
         nodes[-1].wait()
         nodes.append(subprocess.Popen([sys.argv[1], "node", "--listen", f"127.0.0.1:{SLOW + 1}", *key]))
@@ -128,6 +144,7 @@ with tempfile.NamedTemporaryFile("w") as token:
             settled()
         print("doom nodes: ok")
     finally:
-        game.kill()
+        for game in games:
+            game.kill()
         for node in nodes:
             node.kill()

@@ -14,34 +14,43 @@ pub const FILM_SHARE: u32 = 10
 const PART: u64 = 512 << 10
 /// A start with every page of the machine, and room for its state.
 priv const MAX_BASE: u64 = MEMORY + (1 << 20)
+/// Starts a node keeps, one for each game that uses it.
+priv const STARTS: u64 = 4
+/// A running game asks for its start every second, but gets no answer while the node plays a share.
+priv const IN_USE: u64 = 300000000000
+/// Longer than a part takes, even on a slow link.
+priv const PART_LIMIT: u64 = 30000000000
 /// Moments a node keeps, so that a player can fork again while an earlier fork finishes.
 priv const MOMENTS: u64 = 4
 /// A share of films is about 3.4 MB, so this is enough at half a megabit a second.
 priv const ANSWER: u64 = 60000000000
 priv const MAX_FRAMES: u32 = 60 * RATE
 
-priv linear struct Kept { priv id: [u8; 32], priv game: Frozen }
+/// A start or a moment. `asked` is when a game last asked for a start.
+priv linear struct Kept { priv id: [u8; 32], priv game: Frozen, priv asked: u64 }
 
-/// Plays futures for others. It keeps one start, the moments of it, and a start still arriving.
+/// Plays futures for others. It keeps a few starts and moments, and one start still arriving.
 linear struct Helper {
     priv starts: Vec<Kept>
     priv moments: Vec<Kept>
     priv arriving: [u8; 32]
     priv parts: Vec<u8>
+    /// When the last part arrived.
+    priv moved: u64
 }
 
-fn Helper.new() -> Helper { Helper { starts: Vec.new(), moments: Vec.new(), arriving: [0; 32], parts: [] } }
+fn Helper.new() -> Helper { Helper { starts: Vec.new(), moments: Vec.new(), arriving: [0; 32], parts: [], moved: 0 } }
 
 priv fn drop_first(mut some: Vec<Kept>) needs { Kvm } {
-    if some.try_remove(0) is .Some(k) { match k { Kept { id: _, game } => game.close() } }
+    if some.try_remove(0) is .Some(k) { match k { Kept { game, .. } => game.close() } }
 }
 
 fn Helper.close(move h: Helper) needs { Kvm } {
     while h.starts.len() > 0 { drop_first(mut h.starts) }
     while h.moments.len() > 0 { drop_first(mut h.moments) }
     match h { Helper { starts, moments, .. } => {
-        starts.drain_with({ move k: Kept => match k { Kept { id: _, game } => game.close() } })
-        moments.drain_with({ move k: Kept => match k { Kept { id: _, game } => game.close() } })
+        starts.drain_with({ move k: Kept => match k { Kept { game, .. } => game.close() } })
+        moments.drain_with({ move k: Kept => match k { Kept { game, .. } => game.close() } })
     } }
 }
 
@@ -49,22 +58,29 @@ priv fn place(some: Vec<Kept>, id: [u8; 32]) -> Option<u64> { some.find_index({ 
 
 priv fn unusable(e: MachineError) -> link.WireError { link.refuse(e.text()) }
 
-priv fn Helper.take_part(mut h: Helper, mut f: link.Fields) needs { Kvm } fails { link.WireError } {
+/// Makes sure that `id` can arrive without taking a place from a game that is still running.
+priv fn Helper.make_room(mut h: Helper, id: [u8; 32], now: u64) needs { Kvm } fails { link.WireError } {
+    if h.arriving != id && h.parts.len() > 0 && now < h.moved + PART_LIMIT { fail link.refuse("the node is receiving another game") }
+    if h.starts.len() < STARTS { return }
+    let i = h.starts.find_index({ k: Kept => now >= k.asked + IN_USE }) ?? fail link.refuse("the node is full")
+    if h.starts.try_remove(i) is .Some(k) { match k { Kept { game, .. } => game.close() } }
+}
+
+priv fn Helper.take_part(mut h: Helper, mut f: link.Fields, now: u64) needs { Kvm } fails { link.WireError } {
     let id = f.hash()?
     let whole = f.u64()?
     let at = f.u64()?
     let part = f.rest()
     if whole > MAX_BASE { fail link.refuse("the machine is too large") }
-    if at == 0 { h.arriving = id; h.parts = Vec.with_capacity(whole) }
+    if at == 0 { h.make_room(id, now)?; h.arriving = id; h.parts = Vec.with_capacity(whole) }
     if h.arriving != id || h.parts.len() != at || part.len() > whole - at { fail link.refuse("a part of the machine is missing") }
     h.parts.push_bytes(part[..])
+    h.moved = now
     if h.parts.len() < whole { return }
     let bytes = std.mem.take(mut h.parts)
     if std.hash.blake3(bytes[..]) != id { fail link.refuse("the machine arrived damaged") }
     let game = try { unpack_game(bytes[..])? } catch { e => fail unusable(e) }
-    while h.moments.len() > 0 { drop_first(mut h.moments) }
-    while h.starts.len() > 0 { drop_first(mut h.starts) }
-    h.starts.push(Kept { id, game })
+    h.starts.push(Kept { id, game, asked: now })
 }
 
 priv fn Helper.take_moment(mut h: Helper, mut f: link.Fields) needs { Kvm } fails { link.WireError } {
@@ -76,18 +92,21 @@ priv fn Helper.take_moment(mut h: Helper, mut f: link.Fields) needs { Kvm } fail
     if std.hash.blake3(changes[..]) != id { fail link.refuse("the moment arrived damaged") }
     let game = try { h.starts[i].game.unpack_since(changes[..])? } catch { e => fail unusable(e) }
     if h.moments.len() >= MOMENTS { drop_first(mut h.moments) }
-    h.moments.push(Kept { id, game })
+    h.moments.push(Kept { id, game, asked: 0 })
 }
 
-fn Helper.handle(mut h: Helper, move f: link.Fields) -> Vec<u8> needs { Kvm, std.tasks.Tasks } fails { link.WireError } {
+fn Helper.handle(mut h: Helper, move f: link.Fields, now: u64) -> Vec<u8> needs { Kvm, std.tasks.Tasks } fails { link.WireError } {
     let out: Vec<u8> = []
     match f.u8()? {
         HOLDS => {
             let id = f.hash()?
             f.end()?
-            out.push(if place(h.starts, id) is .Some(_) { 1 } else { 0 })
+            match place(h.starts, id) {
+                .Some(i) => { h.starts[i].asked = now; out.push(1) }
+                .None => { h.make_room(id, now)?; out.push(0) }
+            }
         }
-        BASE => h.take_part(mut f)?
+        BASE => h.take_part(mut f, now)?
         MOMENT => h.take_moment(mut f)?
         FILMS => {
             let id = f.hash()?
@@ -160,7 +179,7 @@ pub fn serve_node(at: str, token_file: Option<str>)
     while true {
         let request = callers.next(listener, keys, std.sys.Clock.now() + 1000000000)? ?? continue
         match request.open() { (fd, _, f) => {
-            try { link.answer_within(ANSWER, fd, keys.peer, link.REPLY, h.handle(move f)?[..]) } catch {
+            try { link.answer_within(ANSWER, fd, keys.peer, link.REPLY, h.handle(move f, std.sys.Clock.now())?[..]) } catch {
                 link.WireError.Refused { why } => link.answer(fd, keys.peer, link.REFUSAL, why)
                 link.WireError.Malformed | link.WireError.Unauthenticated | link.WireError.Unreachable { .. } =>
                     link.answer(fd, keys.peer, link.REFUSAL, "bad request")
