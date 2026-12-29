@@ -210,11 +210,6 @@ function spot(i, color, fill) {
 function tile_at(e) {
   const c = Math.floor((e.offsetX - left) / size), r = Math.floor(e.offsetY / size), i = r * cols + c;
   if (c < 0 || c >= cols || i < 0 || i >= run.count) return null;
-  // A failure is easy to miss at this size, so its ring counts too.
-  for (const f of failed) {
-    const t = f - run.start;
-    if (Math.abs(t % cols - c) <= 1 && Math.abs(Math.floor(t / cols) - r) <= 1) return t;
-  }
   return i;
 }
 
