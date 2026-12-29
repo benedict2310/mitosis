@@ -27,6 +27,8 @@ jobs:
       - run: blood pkg fetch
       - run: blood check
       - run: blood lint
+      - name: Let the runner's user open KVM, without which its tests pass untried
+        run: sudo chmod 666 /dev/kvm
       # The model check needs an optimised build and longer than the default limit.
       - run: blood test --release --timeout=300
       - run: blood build mitosis.main --release -o build/mitosis
@@ -42,7 +44,5 @@ jobs:
       - run: ./scripts/check_wall.sh ./build/mitosis
       - run: blood build linux.main --release -o build/linux
       - run: ./scripts/build_doom.sh
-      - name: Let the runner's user open KVM
-        run: sudo chmod 666 /dev/kvm
       - name: Fork a Linux machine and find a future that lives
         run: ./build/linux --kernel build/doom/vmlinux --initrd build/doom/initrd
