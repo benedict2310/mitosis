@@ -270,7 +270,8 @@ uint32_t linux_load(uint64_t h, const uint8_t *bytes, size_t len) {
     memcpy(s, bytes, sizeof *s);
     int ok = ioctl(v->fd, KVM_SET_PIT2, &s->pit) == 0 && ioctl(v->fd, KVM_SET_CLOCK, &s->clock) == 0;
     for (int i = 0; ok && i < 3; i++) ok = ioctl(v->fd, KVM_SET_IRQCHIP, &s->irqchip[i]) == 0;
-    ok = ok && ioctl(v->cpu, KVM_SET_SREGS, &s->sregs) == 0 && ioctl(v->cpu, KVM_SET_XCRS, &s->xcrs) == 0 &&
+    ok = ok && ioctl(v->cpu, KVM_SET_SREGS, &s->sregs) == 0 &&
+         (s->xcrs.nr_xcrs == 0 || ioctl(v->cpu, KVM_SET_XCRS, &s->xcrs) == 0) &&
          ioctl(v->cpu, KVM_SET_XSAVE, &s->xsave) == 0 &&
          ioctl(v->cpu, KVM_SET_MSRS, &s->msrs) == (int)MSR_COUNT &&
          ioctl(v->cpu, KVM_SET_LAPIC, &s->lapic) == 0 && ioctl(v->cpu, KVM_SET_VCPU_EVENTS, &s->events) == 0 &&
