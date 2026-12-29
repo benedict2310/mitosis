@@ -5,11 +5,15 @@ set -eu
 cd "$(dirname "$0")/.."
 out=build/doom
 mkdir -p "$out"
+# Files are made in a new private directory and moved into place, so that no link in $out is written through.
+work=$(mktemp -d "$out/work.XXXXXX")
+trap 'rm -rf "$work"' EXIT
 
 fetch() { # url sha256 file
     if ! echo "$2  $3" | sha256sum -c --status 2>/dev/null; then
-        curl -fsSLo "$3" "$1"
-        echo "$2  $3" | sha256sum -c
+        curl -fsSLo "$work/fetched" "$1"
+        echo "$2  $work/fetched" | sha256sum -c
+        mv -fT "$work/fetched" "$3"
     fi
 }
 fetch https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.13/x86_64/vmlinux-6.1.141 \
@@ -19,20 +23,19 @@ fetch https://github.com/freedoom/freedoom/releases/download/v0.13.0/freedoom-0.
 
 commit=e257a09527062bfb986b6e5e0780839b6cbd5b71
 # Fetched every time, because Git would not notice an edited checkout.
-rm -rf "$out/doomgeneric"
-git init -q "$out/doomgeneric"
-git -C "$out/doomgeneric" fetch -q --depth 1 https://github.com/ozkl/doomgeneric "$commit"
-git -C "$out/doomgeneric" checkout -q FETCH_HEAD
+git init -q "$work/doomgeneric"
+git -C "$work/doomgeneric" fetch -q --depth 1 https://github.com/ozkl/doomgeneric "$commit"
+git -C "$work/doomgeneric" checkout -q FETCH_HEAD
 
-root=$out/root
-rm -rf "$root"
+root=$work/root
 mkdir -p "$root"
 unzip -qojd "$root" "$out/freedoom.zip" '*/freedoom1.wad'
 mv "$root/freedoom1.wad" "$root/doom1.wad"
-src=$out/doomgeneric/doomgeneric
+src=$work/doomgeneric/doomgeneric
 game=$(sed -n 's/^SRC_DOOM = //p' "$src/Makefile" | tr ' ' '\n' | grep '\.o$' | grep -v xlib | sed "s|^|$src/|; s|\.o$|.c|")
 gcc -O2 -w -static -DNORMALUNIX -DLINUX -D_DEFAULT_SOURCE -DCMAP256 -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 \
     -I"$src" $game guest/doom/doom.c -o "$root/init" -lm
-(cd "$root" && find . | sort | cpio -o -H newc -R 0:0 --quiet) > "$out/initrd"
-cp "$root/doom1.wad" "$out/doom1.wad"
+(cd "$root" && find . | sort | cpio -o -H newc -R 0:0 --quiet) > "$work/initrd"
+mv -fT "$work/initrd" "$out/initrd"
+mv -fT "$root/doom1.wad" "$out/doom1.wad"
 echo "built $out/vmlinux and $out/initrd"
