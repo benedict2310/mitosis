@@ -173,7 +173,7 @@ async function fork(back) {
 }
 
 // The wall: films of the futures, played at the speed of the game.
-let reel = null, cells = [], steps = [], step = -1, began = 0, end = 0, columns = 20, best = null;
+let reel = null, cells = [], steps = [], step = -1, began = 0, skipped = false, end = 0, columns = 20, best = null;
 const wall = $('wall').getContext('2d'), CW = 80, CH = 60, GAP = 4;
 const scrap = new OffscreenCanvas(80, 50), scrap2d = scrap.getContext('2d'), tile = scrap2d.createImageData(80, 50);
 
@@ -193,7 +193,7 @@ function show(r) {
   enter('wall');
   $('over').hidden = true;
   say(FUTURES + ' Linux machines, each with different key presses. The ten seconds took ' + (r.ms / 1000).toFixed(1) + ' s to compute.');
-  began = 0;
+  began = 0; skipped = false;
   load(r);
   requestAnimationFrame(play);
 }
@@ -229,7 +229,7 @@ function play(now) {
   if (!began) { if (!steps[Math.min(4, end)]) return requestAnimationFrame(play); began = now; }
   const due = Math.min(end, Math.floor((now - began) / 1000 * RATE / r.step));
   while (step < due) {
-    if (!steps[step + 1]) { began = now - (step + 1) * r.step / RATE * 1000; break; }
+    if (!steps[step + 1]) { if (!skipped) began = now - (step + 1) * r.step / RATE * 1000; break; }
     step++;
     draw(steps[step], step); steps[step] = null;
   }
@@ -283,7 +283,7 @@ async function take(future) {
 }
 
 $('go').onclick = () => { if (action) { const run = action; action = null; run(); } };
-$('skip').onclick = () => { began = -1e9; };
+$('skip').onclick = () => { began = -1e9; skipped = true; };
 $('freeze').onclick = () => fork(0);
 $('restart').onclick = async () => {
   count++; reel = null;
