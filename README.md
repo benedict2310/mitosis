@@ -123,6 +123,20 @@ Open the address it prints and play. When you die, choose how far to go back. Th
 
 The game pauses when you leave the page. One browser can play at a time. `scripts/check_doom.py` plays the whole loop without a browser.
 
+### Play the futures on several nodes
+
+Start a node on each computer with `/dev/kvm`, and name them all when you start the game. Every one needs the same token file, a secret of at least 16 bytes. Whoever has it can run any machine on the nodes, and traffic is authenticated but not encrypted, so keep the nodes on a private network.
+
+```sh
+./build/linux node --listen 10.0.0.1:7170 --token-file secret
+./build/linux --kernel build/doom/vmlinux --initrd build/doom/initrd --listen 127.0.0.1:7160 \
+    --nodes 10.0.0.1:7170,10.0.0.2:7170 --token-file secret
+```
+
+Each node gets the whole machine once, about 94 MB. After that a fork sends only the pages that changed since the start of the level, about 0.8 MB. The futures of a node that fails go to the others, and with no nodes left the game plays them itself. `scripts/check_doom_nodes.py` checks that all of these end the same.
+
+This has only run with all nodes on one computer, so it is not known how much faster more computers make it. The game itself stays on the computer that started it: a running Linux machine cannot move yet.
+
 ## Lose a node
 
 Each node sends a copy of its changed machines to the directory every 5 seconds. If a node goes silent for 20 seconds, the other nodes restart its machines from those copies. Work since the last copy is lost.
@@ -147,6 +161,7 @@ The model check explores millions of states, so it needs the release build and t
 | `engine/src/ownership.blood` | The rules for who may run a machine, and their model check beside it |
 | `engine/c/guest.c` | Copy-on-write guest memory, which needs `mmap` |
 | `linux/src` | Linux machines, Doom's controls, futures of a game, and the playable page |
+| `link/src` | Authenticated connections and the scheduler that spreads work, used by both programs |
 | `linux/c/kvm.c` | The KVM calls they need |
 | `scripts/build_doom.sh`, `guest/doom` | The Linux kernel and Doom that run in those machines |
 | `vendor/bloodos` | Pinned BloodOS interpreter |
