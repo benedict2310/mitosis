@@ -193,6 +193,12 @@ static int arm(struct timespec end) {
     return timer_settime(timer, TIMER_ABSTIME, &t, NULL) == 0;
 }
 
+static int passed(struct timespec end) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec > end.tv_sec || (now.tv_sec == end.tv_sec && now.tv_nsec >= end.tv_nsec);
+}
+
 /* Gives the machine `ms` from now, over all runs until the next call. */
 void linux_limit(uint64_t h, uint32_t ms) {
     struct timespec t;
@@ -216,6 +222,7 @@ uint64_t linux_run(uint64_t h) {
     struct kvm_run *r = v->run;
     uint64_t why = 4;
     if (v->end.tv_sec == 0) return why;
+    if (passed(v->end)) return 3; /* a quick write could beat the timer */
     running = r; /* before arming, or a limit that has just passed would be missed */
     if (!arm(v->end)) {
         running = NULL;

@@ -109,8 +109,10 @@ test "a guest that keeps writing to ports still runs out of time" {
         m.limit(200)
         let writes = 0u64
         let late = try { while m.run()?.port == 0x80 { writes += 1 }; false } catch { e => e == .TimedOut }
+        let held = true
+        for _ in 0..1000u32 { held = held && try { let _ = m.run()?; false } catch { e => e == .TimedOut } }
         m.stop()
         let took = (std.sys.Clock.now() - begin) / 1000000
-        assert writes > 1 && late && took >= 200 && took < 2000
+        assert writes > 1 && late && held && took >= 200 && took < 2000
     }
 }
