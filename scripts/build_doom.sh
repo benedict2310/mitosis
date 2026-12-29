@@ -6,8 +6,9 @@ cd "$(dirname "$0")/.."
 out=build/doom
 mkdir -p "$out"
 # Files are made where no other account can swap them, then moved into place without following links.
-work=$(cd "$(mktemp -d)" && pwd)
-trap 'rm -rf "$work"' EXIT
+made=$(mktemp -d)
+trap 'rm -rf "$made"' EXIT
+work=$(cd "$made" && pwd)
 
 fetch() { # url sha256 file
     if ! echo "$2  $3" | sha256sum -c --status 2>/dev/null; then
