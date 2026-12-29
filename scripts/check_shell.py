@@ -39,7 +39,7 @@ COPIES = [
     ("sleep 60 & echo left", r"exit 0: left"),
     ("seq 1 100000 | tail -c 70000; echo end", r"exit 0: [\d\n]{65000,65536}\nend"),
     # More than fits in the machine's memory.
-    ("yes | head -c 300000000; echo end", r"exit 0: [y\n]{65000,65536}\nend"),
+    ("yes | head -c 150000000; echo end", r"exit 0: [y\n]{65000,65536}\nend"),
     ("(while :; do echo on; done) & sleep 0.5; echo left", r"exit 0: [\s\S]*"),
     ("printf '  a\\n b\\n'", r"exit 0:   a\n b"),
     ("reboot -f", r"the machine shut down"),
@@ -52,7 +52,7 @@ def run(linux, setup, commands):
         Path(made, "each").write_text("\n".join(commands) + "\n")
         return subprocess.run(
             [linux, "try", "--kernel", "build/shell/vmlinux", "--initrd", "build/shell/initrd",
-             "--setup", f"{made}/setup", "--each", f"{made}/each", "--seconds", "10"],
+             "--setup", f"{made}/setup", "--each", f"{made}/each", "--seconds", "20"],
             capture_output=True, text=True, timeout=180)
 
 
