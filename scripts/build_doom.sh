@@ -18,11 +18,11 @@ fetch https://github.com/freedoom/freedoom/releases/download/v0.13.0/freedoom-0.
     3f9b264f3e3ce503b4fb7f6bdcb1f419d93c7b546f4df3e874dd878db9688f59 "$out/freedoom.zip"
 
 commit=e257a09527062bfb986b6e5e0780839b6cbd5b71
-if [ "$(git -C "$out/doomgeneric" rev-parse HEAD 2>/dev/null)" != "$commit" ]; then
-    rm -rf "$out/doomgeneric"
-    git clone -q https://github.com/ozkl/doomgeneric "$out/doomgeneric"
-    git -C "$out/doomgeneric" checkout -q "$commit"
-fi
+# Fetched every time, because Git would not notice an edited checkout.
+rm -rf "$out/doomgeneric"
+git init -q "$out/doomgeneric"
+git -C "$out/doomgeneric" fetch -q --depth 1 https://github.com/ozkl/doomgeneric "$commit"
+git -C "$out/doomgeneric" checkout -q FETCH_HEAD
 
 root=$out/root
 rm -rf "$root"

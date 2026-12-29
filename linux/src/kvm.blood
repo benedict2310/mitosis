@@ -12,7 +12,8 @@ pub shareable extern service Kvm {
     fn read(vm: u64, at: u64, mut out: [u8]) -> u32 = "linux_read"
     fn write(vm: u64, at: u64, bytes: [u8]) -> u32 = "linux_write"
     fn start(vm: u64, entry: u64, info: u64, stack: u64, tables: u64, segments: u64) -> u32 = "linux_start"
-    fn run(vm: u64, ms: u32) -> u64 = "linux_run"
+    fn limit(vm: u64, ms: u32) = "linux_limit"
+    fn run(vm: u64) -> u64 = "linux_run"
     fn state_size() -> u64 = "linux_state_size"
     fn save(vm: u64, mut out: [u8]) -> u32 = "linux_save"
     fn load(vm: u64, bytes: [u8]) -> u32 = "linux_load"
@@ -54,9 +55,12 @@ pub fn Machine.write(m: Machine, at: u64, bytes: [u8]) needs { Kvm } fails { Mac
     if Kvm.write(m.vm, at, bytes) == 0 { fail .BadAddress }
 }
 
-/// Runs until the guest writes to a port. A guest that takes longer than `ms` has hung.
-pub fn Machine.run(mut m: Machine, ms: u32) -> Signal needs { Kvm } fails { MachineError } {
-    let why = Kvm.run(m.vm, ms)
+/// Gives the guest `ms` from now, however often it stops in between. `run` needs this first.
+pub fn Machine.limit(mut m: Machine, ms: u32) needs { Kvm } { Kvm.limit(m.vm, ms) }
+
+/// Runs until the guest writes to a port. One that is still running at its limit has hung.
+pub fn Machine.run(mut m: Machine) -> Signal needs { Kvm } fails { MachineError } {
+    let why = Kvm.run(m.vm)
     match why & 255 {
         1 => Signal { port: ((why >> 8) & 0xffff).to_u32(), value: (why >> 32).to_u32() }
         2 => fail .ShutDown
