@@ -91,7 +91,7 @@ priv fn run(a: Args) -> u8
 
 priv fn show(o: Outcome) -> str {
     let how = if o.late { "took too long" } else { "exit ${o.code}" }
-    "$how: ${str.from_utf8_lossy(o.output[..]).trim()}"
+    "$how: ${str.from_utf8_lossy(o.output[..]).trim_end()}"
 }
 
 priv struct Trial { kernel: str, initrd: str, setup: str, each: str, seconds: u32 }
