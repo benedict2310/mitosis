@@ -137,6 +137,19 @@ Each node gets the whole machine once, about 94 MB, in the background. Until it 
 
 This has only run with all nodes on one computer, so it is not known how much faster more computers make it. The game itself stays on the computer that started it: a running Linux machine cannot move yet.
 
+### Try commands in copies of one machine
+
+The same forks work for a machine that runs shell commands. It has BusyBox and Python, and no network.
+
+```sh
+./scripts/build_shell.sh
+./build/linux try --kernel build/shell/vmlinux --initrd build/shell/initrd --setup setup.sh --each commands.txt
+```
+
+The script in `--setup` runs once. The machine is then frozen with its files, memory and any programs left running in the background, and each line of `--each` runs in its own copy. A command that fails, hangs or takes its machine down does not affect the others. Each may take 30 seconds, or `--seconds`. The last 64 kB of its output are kept. The exit code is 0 when a command worked, 1 when none did or the setup failed, and 2 on an error.
+
+`scripts/check_shell.py build/linux` shows this with a server that counts in memory: each copy goes on from the same count.
+
 ## Lose a node
 
 Each node sends a copy of its changed machines to the directory every 5 seconds. If a node goes silent for 20 seconds, the other nodes restart its machines from those copies. Work since the last copy is lost.
@@ -164,6 +177,7 @@ The model check explores millions of states, so it needs the release build and t
 | `link/src` | Authenticated connections and the scheduler that spreads work, used by both programs |
 | `linux/c/kvm.c` | The KVM calls they need |
 | `scripts/build_doom.sh`, `guest/doom` | The Linux kernel and Doom that run in those machines |
+| `scripts/build_shell.sh`, `guest/shell` | The Linux machine that runs shell commands |
 | `vendor/bloodos` | Pinned BloodOS interpreter |
 | `guest` | Kernel and demo app images, with the app sources |
 
