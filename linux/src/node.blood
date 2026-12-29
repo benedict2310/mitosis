@@ -11,11 +11,13 @@ const FILMS: u8 = 4
 
 /// Futures in one share. A film is up to about 340 kB.
 pub const FILM_SHARE: u32 = 10
-const PART: u64 = 8 << 20
+const PART: u64 = 2 << 20
 /// A start with every page of the machine, and room for its state.
 priv const MAX_BASE: u64 = MEMORY + (1 << 20)
 /// Moments a node keeps, so that a player can fork again while an earlier fork finishes.
 priv const MOMENTS: u64 = 4
+/// A share of films is about 3.4 MB, so this is enough at half a megabit a second.
+priv const ANSWER: u64 = 60000000000
 priv const MAX_FRAMES: u32 = 60 * RATE
 
 priv linear struct Kept { priv id: [u8; 32], priv game: Frozen }
@@ -158,7 +160,7 @@ pub fn serve_node(at: str, token_file: Option<str>)
     while true {
         let request = callers.next(listener, keys, std.sys.Clock.now() + 1000000000)? ?? continue
         match request.open() { (fd, _, f) => {
-            try { link.answer(fd, keys.peer, link.REPLY, h.handle(move f)?[..]) } catch {
+            try { link.answer_within(ANSWER, fd, keys.peer, link.REPLY, h.handle(move f)?[..]) } catch {
                 link.WireError.Refused { why } => link.answer(fd, keys.peer, link.REFUSAL, why)
                 link.WireError.Malformed | link.WireError.Unauthenticated | link.WireError.Unreachable { .. } =>
                     link.answer(fd, keys.peer, link.REFUSAL, "bad request")

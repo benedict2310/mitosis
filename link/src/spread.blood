@@ -3,9 +3,20 @@ namespace link
 /// Long enough for a full share in which every future hangs.
 priv const SHARE_TIMEOUT: u64 = 180000000000
 pub const CONNECT_LIMIT: u64 = 5000000000
+/// How long an answer may stop arriving partway.
+priv const STALL_LIMIT: u64 = 10000000000
 
 /// A share on its way to a node, or being run by it. `end` holds until it is `sent`.
-priv linear struct Flight { priv fd: std.os.Fd, priv task: Task, priv sent: bool, priv end: u64 }
+/// `rx` is what has arrived of the `want` bytes of the answer, the last of it at `moved`.
+priv linear struct Flight {
+    priv fd: std.os.Fd
+    priv task: Task
+    priv sent: bool
+    priv end: u64
+    priv rx: std.bytes.Bytes
+    priv want: u64
+    priv moved: u64
+}
 
 /// What every share gave, in the order of the futures, and which nodes did the work.
 pub struct Spread<T> { pub parts: Vec<T>, pub workers: Vec<Worker> }
@@ -15,7 +26,23 @@ priv fn take_off(to: str, task: Task) -> Flight needs { std.sys.Clock, std.sys.N
     let addr = try { std.sys.SocketAddr.parse(to)? } catch { _ => fail refuse("addresses look like 10.0.0.1:7000") }
     let start = try { std.sys.Net.connect_start(addr)? } catch { _ => fail broken("no connection to $to") }
     let fd = match start { .Connected { fd } | .InProgress { fd } => fd }
-    Flight { fd, task, sent: false, end: std.sys.Clock.now() + CONNECT_LIMIT }
+    Flight { fd, task, sent: false, end: std.sys.Clock.now() + CONNECT_LIMIT, rx: std.bytes.Bytes.new(), want: FRAME_HEAD, moved: 0 }
+}
+
+/// Reads what has arrived of the answer, without waiting for the rest.
+priv fn Flight.read(mut f: Flight, key: [u8; 32]) -> Option<Fields> needs { std.sys.Clock, std.sys.Net } fails { WireError } {
+    let got = try { std.sys.Net.recv_upto(f.fd, mut f.rx, f.want - f.rx.len())? } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { return .None } else { fail broken("connection lost") }
+    }
+    if got == 0 { fail broken("connection closed; the token may be wrong") }
+    f.moved = std.sys.Clock.now()
+    if f.rx.len() < f.want { return .None }
+    if f.want == FRAME_HEAD {
+        let (_, len) = open_head(Keys { peer: key, user: .None }, f.rx.view_of())?
+        f.want += len
+        if len > 0 { return .None }
+    }
+    .Some(Fields.new(open_answer(open_frame(f.rx)?)?))
 }
 
 /// Sends the share once connected. Answers with the results when they are back.
@@ -23,13 +50,13 @@ priv fn Flight.go_on(mut f: Flight, key: [u8; 32], kind: u8, share: [u8], end: u
     needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
 {
     if !wait_ready(f.fd, if f.sent { std.os.POLLIN } else { std.os.POLLOUT }, 0)? {
-        if std.sys.Clock.now() >= end { fail broken("timed out") }
+        let now = std.sys.Clock.now()
+        if now >= end || f.rx.len() > 0 && now >= f.moved + STALL_LIMIT { fail broken("timed out") }
         return .None
     }
-    let limit = std.sys.Clock.now() + CONNECT_LIMIT
-    if f.sent { return .Some(Fields.new(read_answer(f.fd, key, limit)?)) }
+    if f.sent { return f.read(key)? }
     try { std.sys.Net.connect_finish(f.fd)? } catch { _ => fail broken("no connection") }
-    send_kind(f.fd, key, kind, share, limit)?
+    send_kind(f.fd, key, kind, share, std.sys.Clock.now() + CONNECT_LIMIT)?
     f.sent = true
     .None
 }

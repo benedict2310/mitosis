@@ -65,7 +65,12 @@ pub fn recv_frame(fd: std.os.Fd, key: [u8; 32], end: u64) -> Fields
             want += len
         }
     }
-    let body = rx.view_of()[FRAME_HEAD..want]
+    open_frame(rx)?
+}
+
+/// The contents of a whole frame whose head was checked.
+fn open_frame(rx: std.bytes.Bytes) -> Fields fails { WireError } {
+    let body = rx.view_of()[FRAME_HEAD..rx.len()]
     if !rx.view_of()[4..FRAME_SIGNED].eq(std.hash.blake3(body)) { fail .Malformed }
     Fields.new(body.to_vec())
 }
@@ -107,7 +112,10 @@ pub fn send_kind(fd: std.os.Fd, key: [u8; 32], kind: u8, body: [u8], end: u64)
 pub fn read_answer(fd: std.os.Fd, key: [u8; 32], end: u64) -> Vec<u8>
     needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
 {
-    let f = recv_frame(fd, key, end)?
+    open_answer(recv_frame(fd, key, end)?)?
+}
+
+fn open_answer(move f: Fields) -> Vec<u8> fails { WireError } {
     let answer = f.u8()?
     let content = f.rest()
     if answer == REPLY { return content }
@@ -118,10 +126,17 @@ pub fn read_answer(fd: std.os.Fd, key: [u8; 32], end: u64) -> Vec<u8>
 pub fn answer(fd: std.os.Fd, key: [u8; 32], kind: u8, content: [u8])
     needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio }
 {
+    answer_within(ANSWER_TIMEOUT, fd, key, kind, content)
+}
+
+/// Answers a caller who may take up to `timeout` to receive it. Nobody else is served meanwhile.
+pub fn answer_within(timeout: u64, fd: std.os.Fd, key: [u8; 32], kind: u8, content: [u8])
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio }
+{
     let out: Vec<u8> = [kind]
     out.push_bytes(content)
     // The caller may have gone. It has to cope with a lost answer anyway.
-    try { send_frame(fd, key, out[..], std.sys.Clock.now() + ANSWER_TIMEOUT)? } catch { e => note("lost an answer: ${e.text()}") }
+    try { send_frame(fd, key, out[..], std.sys.Clock.now() + timeout)? } catch { e => note("lost an answer: ${e.text()}") }
 }
 
 /// Opens a listener. Only this machine may connect unless callers need a secret token.
