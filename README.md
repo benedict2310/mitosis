@@ -102,12 +102,16 @@ blood build linux.main --release -o build/linux
 This lets 200 careless players loose, goes back to two seconds before one of them dies, and forks 200 Linux machines from there. Each presses different keys for ten seconds:
 
 ```text
-player 6 has 40 health, 70 frames before death
-8 of 200 futures lived, in 1348 ms
-future 163 lived with 13 health and 3 more kills; played again it ended the same
+player 23 has 15 health, 70 frames before death
+2 of 200 futures lived, in 1926 ms
+future 94 lived with 7 health and 1 more kills; played again it ended the same
 ```
 
-"The same" means the same screen and player. Memory can differ, because the Linux kernel reads the real clock. Going back works by playing the recorded keys again. These machines can't yet move between nodes or appear on the wall. The exit code is 0 when a future lives and repeats, 1 when none lives, and 2 on an error.
+"The same" means the same screen and player. Memory can differ, because the Linux kernel reads the real clock. Going back works by playing the recorded keys again.
+
+From two seconds before each of 12 deaths, 1 to 73 of 200 futures lived. From one second before, only 6 of the 12 had any that did.
+
+These machines can't yet move between nodes or appear on the wall. The exit code is 0 when a future lives and repeats, 1 when none lives, and 2 on an error.
 
 ## Lose a node
 

@@ -72,6 +72,9 @@ void DG_Init(void) {
 }
 
 void DG_DrawFrame(void) {
+    static int drawn = -1;
+    if (gametic == drawn) return; /* Doom also draws while it waits for its clock */
+    drawn = gametic;
     const player_t *p = &players[consoleplayer];
     for (int i = 0; i < 256; i++) {
         picture[SCREEN + i * 3] = colors[i].r;
