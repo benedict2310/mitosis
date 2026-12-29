@@ -110,9 +110,12 @@ with tempfile.NamedTemporaryFile("w") as token:
 
         first = fork_on(3)
         assert [f["future"] for f in first["films"]] == list(range(COUNT))
+        # A node may still be playing up to 8 shares that another node finished first, and cannot help until it is done.
+        time.sleep(1 + first["ms"] / 1500)
         threading.Timer(first["ms"] / 2000, nodes[1].kill).start()
         second = fork()
-        assert second["nodes"] in (2, 3) and second["films"] == first["films"], "a lost node changed the futures"
+        assert second["nodes"] in (2, 3), f"{second['nodes']} nodes helped"
+        assert second["films"] == first["films"], "a lost node changed the futures"
         for node in nodes:
             node.kill()
             node.wait()
