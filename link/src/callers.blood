@@ -34,6 +34,11 @@ priv const MAX_USERS: u64 = 48
 priv const HEAD_TIMEOUT: u64 = 5000000000
 priv const BODY_TIMEOUT: u64 = 10000000000
 priv const LISTENER: u64 = 0
+/// Bytes a second on the slowest link between nodes that still works, about 0.26 Mbit/s.
+priv const SLOWEST: u64 = 32768
+
+/// How long `len` bytes may take between nodes.
+pub fn transfer_time(len: u64) -> u64 { len * SECOND / SLOWEST }
 
 /// A connection whose request has not fully arrived.
 priv linear struct Caller {
@@ -112,7 +117,7 @@ priv fn Caller.read(mut w: Caller, keys: Keys, now: u64) -> bool needs { std.sys
     let (role, len) = open_head(keys, w.rx.view_of())?
     w.role = .Some(role)
     w.want += len
-    w.end = now + BODY_TIMEOUT
+    w.end = now + BODY_TIMEOUT + if role == .Peer { transfer_time(len) } else { 0 }
     false
 }
 

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Plays the futures of one moment on three nodes, then with a node killed partway, then with no
-nodes left, then with one node whose answers come back at 4 Mbit/s. Each time they must end the
-same. Usage: check_doom_nodes.py path/to/linux"""
+nodes left, then with one node on a slow link. Each time they must end the same. Usage: check_doom_nodes.py path/to/linux"""
 import json
 import re
 import socket
@@ -15,16 +14,19 @@ import urllib.request
 
 COUNT, FORWARD, LEFT = 400, 1, 4
 PORTS = (7171, 7172, 7173)
-SLOW, RATE = 7175, 500_000
+SLOW = 7175
+# Bytes a second. The whole start would take 25 minutes at UP, so only its first parts go that slowly.
+UP, DOWN, SLOW_PARTS = 62_500, 500_000, 3
+FRAME_HEAD, BASE, MOMENT = 68, 2, 3
 
 
-def carry(source, to, lock=None):
-    """Copies one direction of a connection. With a lock, all connections share RATE bytes a second."""
+def carry(source, to, rate=None, lock=None):
+    """Copies one direction of a connection. Connections with the same lock share `rate` bytes a second."""
     try:
         while data := source.recv(16384):
-            if lock:
+            if rate:
                 with lock:
-                    time.sleep(len(data) / RATE)
+                    time.sleep(len(data) / rate)
             to.sendall(data)
         to.shutdown(socket.SHUT_WR)
     except OSError:
@@ -32,8 +34,15 @@ def carry(source, to, lock=None):
         to.close()
 
 
+def carry_request(source, to, lock, parts):
+    head = source.recv(FRAME_HEAD + 1, socket.MSG_PEEK | socket.MSG_WAITALL)
+    kind = head[FRAME_HEAD] if len(head) > FRAME_HEAD else 0
+    parts.extend([kind] * (kind == BASE))
+    carry(source, to, UP if kind == MOMENT or kind == BASE and len(parts) <= SLOW_PARTS else None, lock)
+
+
 def slow_link(port):
-    door, lock = socket.create_server(("127.0.0.1", SLOW), backlog=64), threading.Lock()
+    door, up, down, parts = socket.create_server(("127.0.0.1", SLOW), backlog=64), threading.Lock(), threading.Lock(), []
     while True:
         game_side = door.accept()[0]
         node_side = socket.socket()
@@ -43,8 +52,8 @@ def slow_link(port):
         except OSError:
             game_side.close()
             continue
-        threading.Thread(target=carry, args=(game_side, node_side), daemon=True).start()
-        threading.Thread(target=carry, args=(node_side, game_side, lock), daemon=True).start()
+        threading.Thread(target=carry_request, args=(game_side, node_side, up, parts), daemon=True).start()
+        threading.Thread(target=carry, args=(node_side, game_side, DOWN, down), daemon=True).start()
 
 
 with tempfile.NamedTemporaryFile("w") as token:
@@ -68,7 +77,7 @@ with tempfile.NamedTemporaryFile("w") as token:
             return json.loads(answer[4:4 + struct.unpack_from("<I", answer)[0]])
 
         def settled():
-            until = time.time() + 90
+            until = time.time() + 180
             while (state := play())["phase"] != "playing":
                 assert time.time() < until, "the game is stuck"
                 time.sleep(0.02)

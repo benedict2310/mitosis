@@ -11,7 +11,7 @@ const FILMS: u8 = 4
 
 /// Futures in one share. A film is up to about 340 kB.
 pub const FILM_SHARE: u32 = 10
-const PART: u64 = 2 << 20
+const PART: u64 = 512 << 10
 /// A start with every page of the machine, and room for its state.
 priv const MAX_BASE: u64 = MEMORY + (1 << 20)
 /// Moments a node keeps, so that a player can fork again while an earlier fork finishes.

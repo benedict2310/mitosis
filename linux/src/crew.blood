@@ -13,6 +13,11 @@ pub fn Crew.new(key: [u8; 32], nodes: Vec<str>, start: Frozen) -> Crew needs { K
 
 pub fn Crew.is_empty(c: Crew) -> bool { c.nodes.len() == 0 }
 
+/// Sends something large, which a slow link may take long to carry.
+priv fn Crew.send(c: Crew, node: str, kind: u8, body: [u8]) needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError } {
+    let _ = link.call(c.key, node, kind, body, SEND + link.transfer_time(body.len()))?
+}
+
 /// Gives `node` the start of the level, unless it has it.
 priv fn Crew.equip(c: Crew, node: str) needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError } {
     if link.call(c.key, node, HOLDS, c.id, LOOK)?[..].eq([1]) { return }
@@ -24,7 +29,7 @@ priv fn Crew.equip(c: Crew, node: str) needs { std.os.Libc, std.sys.Clock, std.s
         link.put_u64(mut body, c.start.len())
         link.put_u64(mut body, at)
         body.push_bytes(c.start[at..end])
-        let _ = link.call(c.key, node, BASE, body[..], SEND)?
+        c.send(node, BASE, body[..])?
         at = end
     }
 }
@@ -41,7 +46,7 @@ priv fn Crew.ready(c: Crew, moment: Option<Vec<u8>>) -> Vec<str>
     let good = std.tasks.par_map_dynamic(c.nodes[..], 1, { node: str =>
         try {
             c.equip(node)?
-            if moment is .Some(m) { let _ = link.call(c.key, node, MOMENT, m[..], SEND)? }
+            if moment is .Some(m) { c.send(node, MOMENT, m[..])? }
             true
         } catch { e => { link.note("$node cannot help: ${e.text()}"); false } }
     })
