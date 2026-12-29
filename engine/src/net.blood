@@ -26,6 +26,10 @@ pub const FORK: u8 = 11
 pub const SHARE: u8 = 12
 pub const REPLAY: u8 = 13
 const IMAGE: u8 = 14
+pub const INSPECT: u8 = 15
+pub const NODES: u8 = 16
+/// For questions a live node answers at once.
+pub const LOOK_TIMEOUT: u64 = SECOND
 /// Enough for four swarms at once.
 priv const MAX_JOBS: u64 = 64
 priv const REPLY: u8 = 100
@@ -258,6 +262,15 @@ pub fn Directory.serve(mut d: Directory, listener: std.os.Fd, keys: Keys)
     }
 }
 
+/// The addresses of all live nodes, this one first.
+priv fn Node.live_nodes(n: Node) -> Vec<u8> needs { Cluster } {
+    let out: Vec<u8> = []
+    let here = Cluster.address()
+    put_blob(mut out, here)
+    for at in n.nodes { if at != here { put_blob(mut out, at) } }
+    out
+}
+
 /// Nodes may only offer machines and fetch frozen ones. Everything else is for users.
 fn Node.handle(mut n: Node, role: Role, move f: Fields) -> Vec<u8>
     needs { Guest, Cluster, std.sys.Clock } fails { WireError }
@@ -276,6 +289,14 @@ fn Node.handle(mut n: Node, role: Role, move f: Fields) -> Vec<u8>
         n.fetch_image(s)?
         return n.replay(s)?
     }
+    if kind == INSPECT {
+        let s = f.share()?
+        let until = f.u64()?
+        f.end()?
+        n.fetch_image(s)?
+        return n.inspect(s, until)?
+    }
+    if kind == NODES { f.end()?; return n.live_nodes() }
     if kind == STATUS { f.end()?; return std.bytes.of_str(n.status()) }
     let name = f.text()?
     if kind == START {
@@ -292,9 +313,7 @@ fn Node.handle(mut n: Node, role: Role, move f: Fields) -> Vec<u8>
         f.end()?
         let out: Vec<u8> = []
         out.push_bytes(n.freeze(name)?)
-        let here = Cluster.address()
-        put_blob(mut out, here)
-        for at in n.nodes { if at != here { put_blob(mut out, at) } }
+        out.push_bytes(n.live_nodes()[..])
         return out
     }
     if kind == CONSOLE { f.end()?; return n.console(name)? }

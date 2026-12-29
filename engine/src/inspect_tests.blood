@@ -1,0 +1,39 @@
+namespace mitosis
+
+priv fn look(c: Checkpoint, future: u32, until: u64) -> (Moment, str) needs { Guest } fails { EngineError } {
+    let out: Vec<u8> = []
+    let (m, _) = swarm_for(0, 1).inspect(c, future, until, mut out)?
+    (m, std.text.from_utf8_lossy(out[..]))
+}
+
+test "a crash is found at its exact instruction, and a replay stops on either side of it" {
+    provide { Guest, std.sys.Host } {
+        let kernel = std.sys.Fs.read("guest/kernel.elf")?
+        let app = std.sys.Fs.read("guest/rare_window.elf")?
+        let c = prepare(kernel[..], app[..], "ap")?
+        defer { c.close() }
+        let (all, text) = look(c, 9828, std.u64.MAX)?
+        assert all.verdict == .Failed && all.end == 78009736 && all.clock == all.end
+        assert text.contains("Application fault.")
+        // The app's `brk` instruction, just after a two-second window ends.
+        assert all.fault == 78000260 && all.fault_pc == 0x40700274
+
+        let (before, text) = look(c, 9828, all.fault - 1)?
+        assert before.clock == all.fault - 1 && before.pc == all.fault_pc && before.level == 0
+        assert !text.contains("Application fault.")
+        let (after, _) = look(c, 9828, all.fault)?
+        assert after.level == 1
+
+        let (healthy, text) = look(c, 9827, std.u64.MAX)?
+        assert healthy.verdict == .Passed && healthy.fault == 0 && text.contains("slot 49 ok")
+    }
+}
+
+test "node status lines are read, and machines that left are skipped" {
+    let m = seen_in("shop waiting for the directory, ownership 2, clock 184695") ?? fail WireError.Malformed
+    assert m.name == "shop" && m.state == "waiting for the directory"
+    let m = seen_in("my shop idle, ownership 1, clock 5") ?? fail WireError.Malformed
+    assert m.name == "my shop" && m.state == "idle"
+    assert seen_in("shop gone, ownership 2, clock 0") is .None
+    assert seen_in("") is .None && seen_in(", ownership 2") is .None
+}

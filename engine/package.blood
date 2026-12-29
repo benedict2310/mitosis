@@ -2,7 +2,10 @@ Package {
     name: "mitosis"
     src: "src"
     entry: "mitosis.main"
-    deps: [Dep { name: "machine", source: .Path { path: "../vendor/bloodos/machine" }, allow_ffi: true }]
+    deps: [
+        Dep { name: "machine", source: .Path { path: "../vendor/bloodos/machine" }, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
     ffi: Ffi {
         symbols: ["guest_*"]
         common: Link { c_sources: ["c/guest.c"] }

@@ -3,6 +3,9 @@ namespace machine
 /// Guest instructions executed since boot, plus time skipped while idle.
 pub fn clock(b: Board) -> u64 { b.devices.clock }
 
+/// The program counter, privilege level, cause of the last exception and where it was taken.
+pub fn processor(b: Board) -> (u64, u32, u64, u64) { (b.cpu.pc, if user(b.cpu) { 0 } else { 1 }, b.cpu.esr, b.cpu.elr) }
+
 /// Lets time pass for an idle guest. Never moves the clock backwards.
 pub fn idle_until(mut b: Board, at: u64) {
     if b.devices.clock < at { b.devices.clock = at }

@@ -62,6 +62,17 @@ pub fn Machine.detach(move m: Machine) -> u64 {
     match m { Machine { board: _, ram } => ram }
 }
 
+/// Where the processor is, its privilege level, why it last entered the kernel, and from where.
+pub fn Machine.processor(m: Machine) -> (u64, u32, u64, u64) { machine.processor(m.board) }
+
+/// Whether the last program to enter the kernel did so by crashing.
+pub fn Machine.faulted(m: Machine) -> bool {
+    let (_, _, cause, _) = m.processor()
+    // Exception classes: system call and trapped instruction are normal ways in.
+    let class = cause >> 26
+    class != 0x15 && class != 0x01
+}
+
 pub fn Machine.clock(m: Machine) -> u64 { machine.clock(m.board) }
 
 /// Runs until the guest is idle, stops, or its clock reaches `until`. Console bytes go to `out`.
@@ -117,6 +128,8 @@ pub fn Checkpoint.fork(c: Checkpoint) -> Machine needs { Guest } fails { EngineE
     if ram == 0 { fail .NoMemory }
     Machine { board: c.board.clone(), ram }
 }
+
+pub fn Checkpoint.clock(c: Checkpoint) -> u64 { machine.clock(c.board) }
 
 pub fn Checkpoint.close(move c: Checkpoint) needs { Guest } {
     match c { Checkpoint { board: _, fd, pages: _ } => Guest.close(fd) }

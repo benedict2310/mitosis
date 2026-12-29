@@ -78,10 +78,15 @@ priv fn Flight.go_on(mut f: Flight, key: [u8; 32], share: [u8], start: u32, coun
     .None
 }
 
+/// Follows a swarm while it runs.
+pub service Watcher { fn landed(node: str, outcomes: Vec<Outcome>); }
+
+pub layer Watcher.Nobody: Watcher { fn landed(node: str, outcomes: Vec<Outcome>) {} }
+
 /// Runs a swarm on every node. Each has a few shares queued, so faster nodes do more. A share
 /// whose node fails, or is the last one still busy, goes to another.
 pub fn spread(key: [u8; 32], o: Origin, s: Swarm) -> Spread
-    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { WireError }
+    needs { Watcher, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { WireError }
 {
     let p = Plan.new(o.nodes, s.count)
     // When each node last answered. It works through its queue in order, so only the gap counts.
@@ -109,6 +114,7 @@ pub fn spread(key: [u8; 32], o: Origin, s: Swarm) -> Spread
                 close_at(mut flights, i)
             } else if got is .Some(some) {
                 heard[task.node] = std.sys.Clock.now()
+                Watcher.landed(p.workers[task.node].at, some)
                 for one in some { outcomes.push(one) }
                 p.landed(task)
                 // Another node may have the same share. Closing its connection calls it off.
@@ -139,4 +145,29 @@ pub fn replay_on(key: [u8; 32], o: Origin, s: Swarm, node: str, future: u32) -> 
     let f = Fields.new(call_again(key, node, REPLAY, request(o, s, future, 1)[..], COMMAND_TIMEOUT)?)
     let digest = f.hash()?
     (digest, std.text.from_utf8_lossy(f.rest()[..]))
+}
+
+/// A replay stopped at one moment: where it stopped, a digest of the whole machine, and its output.
+pub struct Scene { pub moment: Moment, pub digest: [u8; 32], pub text: str }
+
+/// Replays one future on `node` up to guest time `until`.
+pub fn inspect_on(key: [u8; 32], o: Origin, s: Swarm, node: str, future: u32, until: u64) -> Scene
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+{
+    let body = request(o, s, future, 1)
+    put_u64(mut body, until)
+    let f = Fields.new(call(key, node, INSPECT, body[..], COMMAND_TIMEOUT)?)
+    let digest = f.hash()?
+    let moment = f.moment()?
+    Scene { moment, digest, text: std.text.from_utf8_lossy(f.rest()[..]) }
+}
+
+/// The live nodes, as `node` knows them.
+pub fn nodes_from(key: [u8; 32], node: str) -> Vec<str>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+{
+    let f = Fields.new(call(key, node, NODES, [], LOOK_TIMEOUT)?)
+    let nodes: Vec<str> = []
+    while f.peek() is .Some(_) { nodes.push(f.text()?) }
+    nodes
 }

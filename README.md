@@ -2,7 +2,7 @@
 
 A cluster that forks, moves and rewinds running [BloodOS](https://github.com/x-ryoppippi/bloodos) machines, written in [Blood](https://github.com/anomalyco/blood). The full plan is in [docs/design.md](docs/design.md).
 
-Machines can fork, move between nodes, and restart on another node when theirs dies, and one command spreads a fork across all nodes. All of this has been tested between a Mac and a Linux VM. The live wall for the demo is not built yet.
+Machines can fork, move between nodes, and restart on another node when theirs dies, and one command spreads a fork across all nodes. Those have been tested between a Mac and a Linux VM. `mitosis wall` shows it all in a browser.
 
 ## Try it
 
@@ -71,6 +71,24 @@ With a directory and any number of nodes running, start a machine that has the p
 
 This runs 10,000 futures across all live nodes, reports the one that crashes, and replays it on each node. The original machine goes on undisturbed. `scripts/check_swarm.sh build/mitosis` does this with four nodes and kills one and freezes another partway through a larger swarm.
 
+## Watch it in a browser
+
+```sh
+./scripts/demo.sh build/mitosis
+```
+
+This runs a directory, four nodes and the wall on your computer, and prints an address to open. Then:
+
+1. Press **Boot shop**, then **Fork 10,000**. Each tile is one future, and one turns red.
+2. Select the red tile. Drag the slider to rewind, or step one instruction at a time into the crash. Every position is a real replay on a node, not a recording.
+3. Press **Replay on every node** to compare the whole final state.
+4. Press **Boot fixed shop**, then **Fork 10,000** again. Every tile stays green.
+5. Move a machine to another node, then press **Press p, Enter** to finish its command there. The script prints the command that kills each node.
+
+The bug is planted, and these timings are known to hit it. Other values of **First future** can find no crash, or several.
+
+To use your own nodes, run `mitosis wall --node ADDR --token-file FILE` with the images that `scripts/demo.sh` uses. The wall only accepts connections from its own computer, and only from the address it prints, which holds a secret.
+
 ## Lose a node
 
 Each node sends a copy of its changed machines to the directory every 5 seconds. If a node goes silent for 20 seconds, the other nodes restart its machines from those copies. Work since the last copy is lost.
@@ -91,7 +109,7 @@ The model check explores millions of states, so it needs the release build and t
 
 | Path | Contents |
 |---|---|
-| `engine/src` | The engine, nodes, directory and command line |
+| `engine/src` | The engine, nodes, directory, command line and wall |
 | `engine/src/ownership.blood` | The rules for who may run a machine, and their model check beside it |
 | `engine/c/guest.c` | Copy-on-write guest memory, which needs `mmap` |
 | `vendor/bloodos` | Pinned BloodOS interpreter |

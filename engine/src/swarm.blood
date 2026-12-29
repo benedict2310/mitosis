@@ -46,6 +46,69 @@ pub fn Machine.play(mut m: Machine, inputs: Vec<Input>, limit: u64, mut out: Vec
     if halt == .Reached { .Limit } else { halt }
 }
 
+/// Replays up to guest time `until`, leaving out input that arrives later.
+priv fn Machine.play_to(mut m: Machine, inputs: Vec<Input>, until: u64, mut out: Vec<u8>)
+    needs { Guest } fails { EngineError }
+{
+    for input in inputs {
+        if input.at > until { break }
+        if m.clock() < input.at && m.run(input.at, mut out) is .Stopped(_) { return }
+        m.deliver(input.at, input.byte)?
+    }
+    let _ = m.run(until, mut out)
+}
+
+/// A replay stopped at some moment, and the times that matter in that future.
+@derive(Copy, Eq, Show)
+pub struct Moment {
+    /// When the machine was frozen, when its input arrived, and when it came to rest.
+    pub from: u64, pub arrives: u64, pub end: u64
+    /// When the kernel stopped a program for a fault, and the address of that instruction, or 0.
+    pub fault: u64, pub fault_pc: u64
+    pub verdict: Verdict
+    /// The clock where this replay stopped, and the processor there.
+    pub clock: u64, pub pc: u64, pub level: u32
+}
+
+/// How far after its input a future is searched for a fault. Every step costs a call.
+priv const FAULT_REACH: u64 = 2000000
+
+/// Finds the instruction that made the kernel stop a program: when it ran, and where it is.
+priv fn Swarm.fault_at(s: Swarm, c: Checkpoint, inputs: Vec<Input>, arrives: u64, end: u64) -> (u64, u64)
+    needs { Guest } fails { EngineError }
+{
+    let out: Vec<u8> = []
+    let m = c.fork()?
+    try { m.play_to(inputs, arrives, mut out)? } catch { e => { m.stop(); fail e } }
+    let last = std.num.min(end, arrives + FAULT_REACH)
+    while !m.faulted() && m.clock() < last { if m.run(m.clock() + 1, mut out) is .Stopped(_) { break } }
+    let (_, _, _, came_from) = m.processor()
+    let found = if m.faulted() { (m.clock(), came_from) } else { (0, 0) }
+    m.stop()
+    found
+}
+
+/// Replays one future up to guest time `until`. Console bytes go to `out`.
+pub fn Swarm.inspect(s: Swarm, c: Checkpoint, future: u32, until: u64, mut out: Vec<u8>) -> (Moment, [u8; 32])
+    needs { Guest } fails { EngineError }
+{
+    let whole: Vec<u8> = []
+    let (done, verdict) = s.run_one(c, future, mut whole)?
+    let end = done.clock()
+    done.stop()
+    let from = c.clock()
+    let inputs = s.inputs(from, future)
+    let arrives = from + future.to_u64() * s.spacing
+    let (fault, fault_pc) = if verdict == .Passed { (0u64, 0u64) } else { s.fault_at(c, inputs, arrives, end)? }
+    let m = c.fork()?
+    try { m.play_to(inputs, std.num.min(until, end), mut out)? } catch { e => { m.stop(); fail e } }
+    let (pc, level, _, _) = m.processor()
+    let moment = Moment { from, arrives, end, fault, fault_pc, verdict, clock: m.clock(), pc, level }
+    let digest = m.digest()
+    m.stop()
+    (moment, digest)
+}
+
 priv fn contains(text: [u8], needle: [u8]) -> bool {
     needle.len() == 0 || std.bytes.find(text, 0, text.len(), needle) < text.len()
 }

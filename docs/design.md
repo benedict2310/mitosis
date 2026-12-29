@@ -190,6 +190,12 @@ mitosis move shop --to node-3
 
 A page served by the control plane. It draws 10,000 tiles on one canvas and receives results in batches. Selecting a tile shows its console, its variation, the crash address, and a slider over instruction counts. The slider runs a real replay on a node; it is not a recording.
 
+**As built in step 4.** `mitosis wall` is one more client of the nodes, like `mitosis fork`. It serves the page to its own computer and holds the user secret, which never reaches the browser. The page has a separate secret, in the address the command prints, so other web sites open in that browser cannot command the cluster.
+
+- **Slider:** a node forks the frozen machine and runs it up to the chosen instruction, every time.
+- **Crash address:** the node steps the replay one instruction at a time until the kernel stops the app, for up to 2 million instructions after the input. It shows that instruction's address.
+- **Limits:** the wall runs one fork at a time and keeps only the latest. It has a fixed command, `app`, and fixed spacing between futures. A request to a node holds up the page until it is answered, for up to 20 seconds.
+
 ## Safety and correctness
 
 - **Model check** the move and lease rules with Blood's `pkg/verify`. The property: at most one node runs a given machine ID. Include lost, repeated and late messages, restarts, and network splits.
@@ -215,7 +221,7 @@ Kubernetes API compatibility, containers, Linux programs, persistent volumes, co
 | 4. The wall | Tiles, console, rewind slider | The whole demo runs from the browser |
 | 5. Services | HTTP requests, replicas, draining and node loss | A node can be drained while its services keep answering |
 
-Step 3 is finished on one VM: one command forks a running machine across four nodes, finds the planted bug and replays it on each. Step 2 is finished: a machine moved mid-command between two real computers, and the model check passes. Step 1 is finished on a virtual machine. It keeps guest memory in C, because Blood has no copy-on-write mapping.
+Step 4 is finished: `scripts/check_wall.sh` runs the demo through the wall. Step 3 is finished: one command forks a running machine across four nodes, finds the planted bug and replays it on each. Step 2 is finished: a machine moved mid-command between two real computers, and the model check passes. Step 1 is finished on a virtual machine. It keeps guest memory in C, because Blood has no copy-on-write mapping.
 
 ## Main risks
 
