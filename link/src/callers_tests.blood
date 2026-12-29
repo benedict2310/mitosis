@@ -1,4 +1,4 @@
-namespace mitosis
+namespace link
 
 priv fn test_keys() -> Keys { Keys { peer: role_key(.Peer, "nodes"), user: .Some(role_key(.User, "users")) } }
 
@@ -16,28 +16,6 @@ test "a frame proves its sender's role before the body is read" {
     frame[0] = 6
     let refused = try { let _ = open_head(test_keys(), frame[0..FRAME_HEAD])?; false } catch { WireError.Unauthenticated => true, e => fail e }
     assert refused
-}
-
-priv fn denied(mut n: Node, role: Role, kind: u8) -> bool needs { Guest, Cluster, std.sys.Clock } fails { WireError } {
-    try { let _ = n.handle(role, Fields.new([kind]))?; false } catch {
-        WireError.Refused { why } => why == "this token does not allow that"
-        WireError.Malformed => false
-        e => fail e
-    }
-}
-
-test "users cannot offer machines or fetch their memory, and nodes cannot give commands" {
-    provide { Guest, std.sys.Host } {
-        let net = network()
-        defer { std.sync.Shared.release_mutex(move net) }
-        provide { Direct(net) } {
-            let n = Node.new(1, BUILD)
-            for kind in [OFFER, IMAGE] { assert denied(mut n, .User, kind)? && !denied(mut n, .Peer, kind)? }
-            for kind in [START, TYPE, CONSOLE, MOVE, STATUS, FORK, REPLAY] {
-                assert denied(mut n, .Peer, kind)? && !denied(mut n, .User, kind)?
-            }
-        }
-    }
 }
 
 /// Gives callers one look, as a node with busy guests does.

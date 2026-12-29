@@ -30,9 +30,9 @@ test "a crash is found at its exact instruction, and a replay stops on either si
 }
 
 test "node status lines are read, and machines that left are skipped" {
-    let m = seen_in("shop waiting for the directory, ownership 2, clock 184695") ?? fail WireError.Malformed
+    let m = seen_in("shop waiting for the directory, ownership 2, clock 184695") ?? fail link.WireError.Malformed
     assert m.name == "shop" && m.state == "waiting for the directory"
-    let m = seen_in("my shop idle, ownership 1, clock 5") ?? fail WireError.Malformed
+    let m = seen_in("my shop idle, ownership 1, clock 5") ?? fail link.WireError.Malformed
     assert m.name == "my shop" && m.state == "idle"
     assert seen_in("shop gone, ownership 2, clock 0") is .None
     assert seen_in("") is .None && seen_in(", ownership 2") is .None

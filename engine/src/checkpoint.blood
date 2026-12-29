@@ -20,7 +20,7 @@ pub fn Machine.save(m: Machine, build: [u8; 32]) -> Vec<u8> needs { Guest } {
     let count = 0u32
     for i in 0..PAGES {
         if Guest.page(m.ram, i, mut page[..]) == 0 { continue }
-        put_u32(mut table, i)
+        link.put_u32(mut table, i)
         table.push_bytes(std.hash.blake3(page[..]))
         data.push_bytes(page[..])
         count += 1
@@ -30,8 +30,8 @@ pub fn Machine.save(m: Machine, build: [u8; 32]) -> Vec<u8> needs { Guest } {
     let out: Vec<u8> = Vec.with_capacity(HEAD + board.len() + table.len() + 32 + data.len())
     out.push_bytes(MAGIC)
     out.push_bytes(build)
-    put_u32(mut out, board.len().to_u32())
-    put_u32(mut out, count)
+    link.put_u32(mut out, board.len().to_u32())
+    link.put_u32(mut out, count)
     out.push_bytes(board[..])
     out.push_bytes(table[..])
     let name = std.hash.blake3(out[..])

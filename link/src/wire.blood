@@ -1,4 +1,4 @@
-namespace mitosis
+namespace link
 
 @derive(Eq, Show)
 pub enum WireError { Malformed, Unauthenticated, Unreachable { why: str }, Refused { why: str } }
@@ -58,6 +58,12 @@ pub fn Fields.blob(mut f: Fields) -> Vec<u8> fails { WireError } {
 pub fn Fields.text(mut f: Fields) -> str fails { WireError } {
     let bytes = f.blob()?
     try { std.text.from_utf8(bytes)? } catch { _ => fail .Malformed }
+}
+
+pub fn Fields.hash(mut f: Fields) -> [u8; 32] fails { WireError } {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = f.u8()? }
+    out
 }
 
 pub fn Fields.end(f: Fields) fails { WireError } { if f.at != f.bytes.len() { fail .Malformed } }

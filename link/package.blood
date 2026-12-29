@@ -1,0 +1,5 @@
+Package {
+    name: "link"
+    src: "src"
+    ffi: Ffi { symbols: [] }
+}

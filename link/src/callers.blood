@@ -1,4 +1,4 @@
-namespace mitosis
+namespace link
 
 /// Who sent a frame, proved by the key it was sealed with.
 @derive(Copy, Eq, Show)
@@ -47,6 +47,10 @@ priv linear struct Caller {
 
 /// One whole request. `fd` still expects an answer.
 pub linear struct Request { pub fd: std.os.Fd, pub role: Role, pub fields: Fields }
+
+pub fn Request.open(move r: Request) -> (std.os.Fd, Role, Fields) {
+    match r { Request { fd, role, fields } => (fd, role, fields) }
+}
 
 /// Everyone connecting to a server. None of them can hold the server up. One without a key
 /// costs it at most a frame head and never takes the place of one with a key. Users cannot fill

@@ -3,6 +3,7 @@ Package {
     src: "src"
     entry: "mitosis.main"
     deps: [
+        Dep { name: "link", source: .Path { path: "../link" }, allow_ffi: true },
         Dep { name: "machine", source: .Path { path: "../vendor/bloodos/machine" }, allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
