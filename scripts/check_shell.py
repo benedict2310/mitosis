@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Forks a Linux machine with a running server, and checks what a different command does in each copy."""
 import re
+import resource
 import subprocess
 import sys
 import tempfile
@@ -49,7 +50,7 @@ COPIES = [
 THEN = "cat file; echo 100 | nc 127.0.0.1 9000"
 
 
-def run(linux, setup, commands, then):
+def run(linux, setup, commands, then, files=1024):
     with tempfile.TemporaryDirectory() as made:
         Path(made, "setup").write_text(setup)
         Path(made, "each").write_text("\n".join(commands) + "\n")
@@ -57,7 +58,8 @@ def run(linux, setup, commands, then):
         return subprocess.run(
             [linux, "try", "--kernel", "build/shell/vmlinux", "--initrd", "build/shell/initrd",
              "--setup", f"{made}/setup", "--each", f"{made}/each", "--then", f"{made}/then", "--seconds", "10"],
-            capture_output=True, text=True, timeout=180)
+            capture_output=True, text=True, timeout=180,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (files, files)))
 
 
 def main():
@@ -76,6 +78,10 @@ def main():
     if not done.stdout.endswith("\nwent on in 1: exit 0: after\n115\n"):
         bad = True
         print("the copy of the first command that worked did not go on from where it was")
+    many = run(linux, "true", ["true"] * 200, "true", files=256).stdout
+    if "\n200 of 200 commands worked" not in many or "\nwent on in 0: " not in many:
+        bad = True
+        print("copies that worked kept later ones from starting, or a later one was chosen")
     if "0 exit 0: hi" not in run(linux, "umount /proc", ["echo hi"], "true").stdout:
         bad = True
         print("a machine without /proc lost its output")

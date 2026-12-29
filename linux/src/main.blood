@@ -116,10 +116,10 @@ priv fn try_each(t: Trial) -> u8
     start = std.sys.Clock.now()
     let moment = s.freeze()?
     defer { moment.close() }
-    let survivors: std.sync.Channel<Survivor> = std.sync.Channel.new(0)
-    let ends = moment.each(commands, t.seconds * 1000, survivors)
+    let best: std.sync.Channel<Survivor> = std.sync.Channel.new(1)
+    let ends = moment.each(commands, t.seconds * 1000, best)
     let took = since(start)
-    let .Some(chosen) = first_of(move survivors) else { report(ends, took)?; return 1 }
+    let .Some(chosen) = take(move best) else { report(ends, took)?; return 1 }
     defer { chosen.stop() }
     report(ends, took)?
     let .Some(then) = t.then else { return 0 }
