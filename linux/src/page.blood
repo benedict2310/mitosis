@@ -104,6 +104,7 @@ async function countdown() {
     await new Promise(r => setTimeout(r, 600));
     if (mine !== count) return;
   }
+  if (!document.hasFocus()) return ready('Paused', '', 'Carry on');
   enter('playing');
 }
 
