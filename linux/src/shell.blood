@@ -88,17 +88,48 @@ pub fn FrozenShell.fork(f: FrozenShell) -> Shell needs { Kvm } fails { MachineEr
 
 pub fn FrozenShell.close(move f: FrozenShell) needs { Kvm } { match f { FrozenShell { c, desk: _ } => c.close() } }
 
+/// A copy that goes on after command `number` worked in it.
+pub linear struct Survivor { pub number: u64, pub shell: Shell }
+
 /// Runs each command in its own copy of the machine, all from the same moment. A command that takes
-/// its machine down, such as `reboot`, fails alone.
-pub fn FrozenShell.each(f: FrozenShell, commands: Vec<str>, ms: u32) -> Vec<std.Result<Outcome, MachineError>> needs { Kvm, std.tasks.Tasks } {
-    std.tasks.par_map_dynamic(commands[..], 1, { c: str => f.alone(c, ms) })
+/// its machine down, such as `reboot`, fails alone. The copies in which one worked stay as they are
+/// and go to `survivors`, in no order. That needs an unbounded channel, as nobody reads it meanwhile.
+pub fn FrozenShell.each(f: FrozenShell, commands: Vec<str>, ms: u32, survivors: std.sync.Channel<Survivor>) -> Vec<std.Result<Outcome, MachineError>>
+    needs { Kvm, std.tasks.Tasks }
+{
+    let numbers: Vec<u64> = []
+    for i in 0..commands.len() { numbers.push(i) }
+    std.tasks.par_map_dynamic(numbers[..], 1, { n: u64 => f.alone(n, commands[n], ms, survivors) })
 }
 
-priv fn FrozenShell.alone(f: FrozenShell, command: str, ms: u32) -> std.Result<Outcome, MachineError> needs { Kvm } {
+priv fn FrozenShell.alone(f: FrozenShell, number: u64, command: str, ms: u32, survivors: std.sync.Channel<Survivor>) -> std.Result<Outcome, MachineError>
+    needs { Kvm }
+{
     try {
         let s = f.fork()?
         let o = try { s.run(command, ms)? } catch { e => { s.stop(); fail e } }
-        s.stop()
+        if o.ok() { hand_over(Survivor { number, shell: s }, survivors) } else { s.stop() }
         .Ok(o)
     } catch { e => .Err(e) }
+}
+
+pub fn Survivor.stop(move s: Survivor) needs { Kvm } { match s { Survivor { number: _, shell } => shell.stop() } }
+
+priv fn hand_over(move s: Survivor, to: std.sync.Channel<Survivor>) needs { Kvm } {
+    match to.try_send(move s) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.stop()
+    }
+}
+
+/// Keeps the survivor of the first command that worked and stops the others.
+pub fn first_of(move survivors: std.sync.Channel<Survivor>) -> Option<Survivor> needs { Kvm } {
+    let first: Option<Survivor> = .None
+    std.sync.Channel.close_drain(move survivors, { move s =>
+        let better = if first is .Some(f) { s.number < f.number } else { true }
+        if better {
+            match std.mem.replace(mut first, .Some(s)) { .Some(old) => old.stop(), .None => {} }
+        } else { s.stop() }
+    })
+    first
 }
