@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18 cpio
       - run: |
           curl -fsSLo blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
           echo '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  blood.tar.gz' | sha256sum -c
@@ -40,3 +40,9 @@ jobs:
       - run: ./scripts/check_node_failure.sh ./build/mitosis
       - run: ./scripts/check_swarm.sh ./build/mitosis
       - run: ./scripts/check_wall.sh ./build/mitosis
+      - run: blood build linux.main --release -o build/linux
+      - run: ./scripts/build_doom.sh
+      - name: Let the runner's user open KVM
+        run: sudo chmod 666 /dev/kvm
+      - name: Fork a Linux machine and find a future that lives
+        run: ./build/linux --kernel build/doom/vmlinux --initrd build/doom/initrd

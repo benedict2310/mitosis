@@ -1,0 +1,51 @@
+namespace linux
+
+priv fn ending(future: u32, dead: bool, kills: i32, health: i32) -> Ending {
+    let player = Player { frame: 1, playing: true, dead, health, armor: 0, bullets: 0, kills, monsters: 9, x: 0, y: 0, angle: 0 }
+    Ending { future, frames: 1, player, screen: 0 }
+}
+
+test "the best future is alive, then has more kills, then more health" {
+    let ends: Vec<Ending> = [ending(1, true, 9, 0), ending(2, false, 1, 90), ending(3, false, 2, 5), ending(4, false, 2, 8)]
+    assert best(ends).map({ move e => e.future }) == .Some(4)
+}
+
+test "nobody is best when everyone died" {
+    let ends: Vec<Ending> = [ending(1, true, 3, 0)]
+    assert best(ends) is .None
+}
+
+test "keys are held for ten frames and differ between futures" {
+    let kinds: Set<u32> = Set.new()
+    for n in 0..50u32 {
+        for f in 0..10u32 { assert Style.Fighter.keys(n, 20 + f) == Style.Fighter.keys(n, 20) }
+        let _ = kinds.insert(Style.Fighter.keys(n, 20))
+    }
+    assert kinds.len() > 20
+}
+
+test "a kernel that is not an ELF image is refused" {
+    provide { Kvm } {
+        if Kvm.open() != 0 { return }
+        let refused = try { let m = Machine.boot([1, 2, 3], [])?; m.stop(); false } catch { e => e == .BadImage }
+        assert refused
+    }
+}
+
+priv fn at_the_end(m: Machine) -> bool needs { Kvm } fails { MachineError } {
+    m.write(MEMORY - 2, [7, 8])?
+    let out: [u8; 2] = [0; 2]
+    m.read(MEMORY - 2, mut out)?
+    let refused = try { m.write(MEMORY - 1, [1, 2])?; false } catch { e => e == .BadAddress }
+    out == [7, 8] && refused
+}
+
+test "a machine's memory can be written and read, but not past its end" {
+    provide { Kvm } {
+        if Kvm.open() != 0 { return }
+        let m = Machine.empty()?
+        let held = try { at_the_end(m)? } catch { e => { m.stop(); fail e } }
+        m.stop()
+        assert held
+    }
+}

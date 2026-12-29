@@ -1,0 +1,9 @@
+Package {
+    name: "linux"
+    src: "src"
+    entry: "linux.main"
+    ffi: Ffi {
+        symbols: ["linux_*"]
+        linux: Link { c_sources: ["c/kvm.c"] }
+    }
+}

@@ -1,0 +1,99 @@
+namespace linux
+
+pub const FORWARD: u32 = 1
+pub const BACK: u32 = 2
+pub const LEFT: u32 = 4
+pub const RIGHT: u32 = 8
+pub const STEP_LEFT: u32 = 16
+pub const STEP_RIGHT: u32 = 32
+pub const FIRE: u32 = 64
+pub const USE: u32 = 128
+pub const RUN: u32 = 256
+
+/// Frames in a second of play.
+pub const RATE: u32 = 35
+/// The screen is 320 by 200 bytes, each an index into the palette of 256 colours that follows it.
+pub const SCREEN: u64 = 64000
+pub const PICTURE: u64 = SCREEN + 768
+
+priv const DESK_PORT: u32 = 0x510
+priv const FRAME_PORT: u32 = 0x514
+priv const SERIAL_PORT: u32 = 0x3f8
+priv const MAGIC: u32 = 0x4d4f4f44
+priv const PICTURE_PAGES: u64 = 16
+/// Far longer than any frame or the boot takes.
+priv const PATIENCE_MS: u32 = 10000
+
+/// The player after a frame.
+@derive(Copy, Eq, Show)
+pub struct Player {
+    pub frame: u32, pub playing: bool, pub dead: bool
+    pub health: i32, pub armor: i32, pub bullets: i32, pub kills: i32, pub monsters: i32
+    pub x: i32, pub y: i32, pub angle: u32
+}
+
+/// A Linux machine whose only program is Doom, stopped at the end of a frame.
+/// `guest/doom/doom.c` is the other side of `desk`.
+pub linear struct Doom { priv m: Machine, priv desk: u64, pub player: Player }
+
+pub linear struct Frozen { priv c: Checkpoint, priv desk: u64, pub player: Player }
+
+/// Boots to the first frame. `log` receives what Linux prints.
+pub fn Doom.boot(kernel: [u8], initrd: [u8], mut log: Vec<u8>) -> Doom needs { Kvm } fails { MachineError } {
+    let m = Machine.boot(kernel, initrd)?
+    let desk = 0u64
+    let player = try {
+        while true {
+            let s = m.run(PATIENCE_MS)?
+            if s.port == SERIAL_PORT { log.push((s.value & 255).to_u8()) }
+            if s.port == DESK_PORT { desk = s.value.to_u64() * PAGE }
+            if s.port == FRAME_PORT { break }
+        }
+        look(m, desk)?
+    } catch { e => { m.stop(); fail e } }
+    Doom { m, desk, player }
+}
+
+priv fn word(b: [u8], i: u64) -> u32 { std.bytes.load_u32_le(b, i * 4) }
+priv fn signed(b: [u8], i: u64) -> i32 { std.bytes.load_i32_le(b, i * 4) }
+
+priv fn look(m: Machine, desk: u64) -> Player needs { Kvm } fails { MachineError } {
+    let b: [u8; 52] = [0; 52]
+    m.read(desk, mut b)?
+    if word(b, 0) != MAGIC { fail .BadImage }
+    Player {
+        frame: word(b, 1), playing: word(b, 3) != 0, dead: word(b, 4) != 0,
+        health: signed(b, 5), armor: signed(b, 6), bullets: signed(b, 7), kills: signed(b, 8), monsters: signed(b, 9),
+        x: signed(b, 10), y: signed(b, 11), angle: word(b, 12),
+    }
+}
+
+/// Plays one frame with `keys` held down.
+pub fn Doom.play(mut d: Doom, keys: u32) needs { Kvm } fails { MachineError } {
+    d.m.put_u32(d.desk + 8, keys)?
+    while d.m.run(PATIENCE_MS)?.port != FRAME_PORT {}
+    d.player = look(d.m, d.desk)?
+}
+
+/// Copies the screen and its palette into `out`, which holds `PICTURE` bytes.
+pub fn Doom.picture(d: Doom, mut out: [u8]) needs { Kvm } fails { MachineError } {
+    if out.len() != PICTURE { fail .BadAddress }
+    let pages: [u8; 128] = [0; 128]
+    d.m.read(d.desk + 64, mut pages)?
+    for i in 0..PICTURE_PAGES {
+        let from = i * PAGE
+        d.m.read(std.bytes.load_u64_le(pages, i * 8) * PAGE, mut out[from..std.num.min(from + PAGE, PICTURE)])?
+    }
+}
+
+pub fn Doom.freeze(mut d: Doom) -> Frozen needs { Kvm } fails { MachineError } {
+    Frozen { c: d.m.freeze()?, desk: d.desk, player: d.player }
+}
+
+pub fn Doom.stop(move d: Doom) needs { Kvm } { match d { Doom { m, desk: _, player: _ } => m.stop() } }
+
+pub fn Frozen.fork(f: Frozen) -> Doom needs { Kvm } fails { MachineError } {
+    Doom { m: f.c.fork()?, desk: f.desk, player: f.player }
+}
+
+pub fn Frozen.close(move f: Frozen) needs { Kvm } { match f { Frozen { c, desk: _, player: _ } => c.close() } }

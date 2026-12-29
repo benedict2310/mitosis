@@ -1,0 +1,91 @@
+namespace linux
+
+/// How a future presses keys. Every choice depends only on the future's number and the frame, so
+/// a number and a checkpoint are enough to play it again.
+@derive(Copy, Eq, Show)
+pub enum Style {
+    /// Walks on and seldom shoots. Used to get into trouble.
+    Careless
+    /// Dodges, turns and shoots.
+    Fighter
+}
+
+priv const HOLD: u32 = 10
+
+@overflow(wrap)
+priv fn mix(future: u32, step: u32) -> u64 {
+    let x = (future.to_u64() << 32 | step.to_u64()) + 0x9e3779b97f4a7c15
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+    x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+    x ^ (x >> 31)
+}
+
+/// The keys that `future` holds in frame `frame` after the checkpoint.
+pub fn Style.keys(s: Style, future: u32, frame: u32) -> u32 {
+    let r = mix(future, frame / HOLD)
+    let turn = match (r >> 4) & 3 { 0 => LEFT, 1 => RIGHT, _ => 0 }
+    match s {
+        .Careless => turn | (if r & 3 != 0 { FORWARD } else { 0 }) | (if (r >> 6) & 3 == 0 { FIRE } else { 0 }) | (if (r >> 8) & 7 == 0 { USE } else { 0 })
+        .Fighter => {
+            let walk = match r & 3 { 0 => FORWARD, 1 => BACK, _ => 0 }
+            let step = match (r >> 2) & 3 { 0 => STEP_LEFT, 1 => STEP_RIGHT, _ => 0 }
+            turn | walk | step | (if (r >> 6) & 3 != 0 { FIRE } else { 0 }) | (if (r >> 8) & 1 == 0 { RUN } else { 0 }) | (if (r >> 9) & 7 == 0 { USE } else { 0 })
+        }
+    }
+}
+
+/// How a future ended: with its player dead, or alive after the last frame. `screen` is a digest.
+@derive(Copy, Eq, Show)
+pub struct Ending { pub future: u32, pub frames: u32, pub player: Player, pub screen: u64 }
+
+pub fn Ending.alive(e: Ending) -> bool { !e.player.dead }
+
+/// Futures of one frozen game, each with different keys.
+@derive(Copy)
+pub struct Futures { pub style: Style, pub start: u32 = 0, pub count: u32, pub frames: u32 }
+
+/// Machines are slow to change processor, so each worker plays its future to the end.
+pub fn Futures.run(f: Futures, from: Frozen) -> Vec<Ending> needs { Kvm, std.tasks.Tasks } fails { MachineError } {
+    let numbers: Vec<u32> = []
+    for i in 0..f.count { numbers.push(f.start + i) }
+    let done = std.tasks.par_map_dynamic(numbers[..], 1, { n: u32 => f.try_one(from, n) })
+    let endings: Vec<Ending> = []
+    for r in done { match r { .Ok(e) => endings.push(e), .Err(e) => fail e } }
+    endings
+}
+
+/// Plays one future and reports how it ended.
+pub fn Futures.try_one(f: Futures, from: Frozen, future: u32) -> std.Result<Ending, MachineError> needs { Kvm } {
+    try {
+        let (d, frames) = f.play(from, future)?
+        let player = d.player
+        let picture: Vec<u8> = Vec.filled(PICTURE, 0)
+        try { d.picture(mut picture[..])? } catch { e => { d.stop(); fail e } }
+        d.stop()
+        .Ok(Ending { future, frames, player, screen: std.bytes.load_u64_le(std.hash.blake3(picture[..]), 0) })
+    } catch { e => .Err(e) }
+}
+
+/// Plays one future and keeps the game, to look at or to carry on playing.
+pub fn Futures.play(f: Futures, from: Frozen, future: u32) -> (Doom, u32) needs { Kvm } fails { MachineError } {
+    let d = from.fork()?
+    let frame = 0u32
+    try {
+        while frame < f.frames && !d.player.dead { d.play(f.style.keys(future, frame))?; frame += 1 }
+    } catch { e => { d.stop(); fail e } }
+    (d, frame)
+}
+
+/// The living future with the most kills, then the most health.
+pub fn best(endings: Vec<Ending>) -> Option<Ending> {
+    let found: Option<Ending> = .None
+    for e in endings {
+        if !e.alive() { continue }
+        let better = match found {
+            .None => true
+            .Some(b) => (e.player.kills, e.player.health) > (b.player.kills, b.player.health)
+        }
+        if better { found = .Some(e) }
+    }
+    found
+}

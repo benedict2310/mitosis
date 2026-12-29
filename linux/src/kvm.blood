@@ -1,0 +1,85 @@
+namespace linux
+
+pub const PAGE: u64 = 4096
+/// Memory of every machine.
+pub const MEMORY: u64 = 128 << 20
+
+/// Hardware virtual machines, behind `c/kvm.c`. Safe across threads, which never share a machine.
+pub shareable extern service Kvm {
+    fn open() -> i32 = "linux_open"
+    fn create(len: u64, file: i32) -> u64 = "linux_new"
+    fn free(vm: u64) = "linux_free"
+    fn read(vm: u64, at: u64, mut out: [u8]) -> u32 = "linux_read"
+    fn write(vm: u64, at: u64, bytes: [u8]) -> u32 = "linux_write"
+    fn start(vm: u64, entry: u64, info: u64, stack: u64, tables: u64, segments: u64) -> u32 = "linux_start"
+    fn run(vm: u64, ms: u32) -> u64 = "linux_run"
+    fn state_size() -> u64 = "linux_state_size"
+    fn save(vm: u64, mut out: [u8]) -> u32 = "linux_save"
+    fn load(vm: u64, bytes: [u8]) -> u32 = "linux_load"
+    fn freeze(vm: u64) -> i32 = "linux_freeze"
+    fn close(fd: i32) = "linux_close"
+}
+
+@derive(Copy, Eq, Show)
+pub enum MachineError { NoKvm, NoMemory, BadImage, BadAddress, Refused, ShutDown, TimedOut }
+
+/// One running Linux machine. `stop` frees it.
+pub linear struct Machine { priv vm: u64 }
+
+/// A frozen machine that any number of machines can start from.
+pub linear struct Checkpoint { priv fd: i32, priv state: Vec<u8> }
+
+/// A value the guest wrote to an I/O port, where the machine is now stopped.
+@derive(Copy, Eq, Show)
+pub struct Signal { pub port: u32, pub value: u32 }
+
+/// Call once before using any machine.
+pub fn open_kvm() needs { Kvm } fails { MachineError } {
+    if Kvm.open() != 0 { fail .NoKvm }
+}
+
+pub fn Machine.empty() -> Machine needs { Kvm } fails { MachineError } {
+    let vm = Kvm.create(MEMORY, -1)
+    if vm == 0 { fail .NoMemory }
+    Machine { vm }
+}
+
+pub fn Machine.stop(move m: Machine) needs { Kvm } { match m { Machine { vm } => Kvm.free(vm) } }
+
+pub fn Machine.read(m: Machine, at: u64, mut out: [u8]) needs { Kvm } fails { MachineError } {
+    if Kvm.read(m.vm, at, mut out) == 0 { fail .BadAddress }
+}
+
+pub fn Machine.write(m: Machine, at: u64, bytes: [u8]) needs { Kvm } fails { MachineError } {
+    if Kvm.write(m.vm, at, bytes) == 0 { fail .BadAddress }
+}
+
+/// Runs until the guest writes to a port. A guest that takes longer than `ms` has hung.
+pub fn Machine.run(mut m: Machine, ms: u32) -> Signal needs { Kvm } fails { MachineError } {
+    let why = Kvm.run(m.vm, ms)
+    match why & 255 {
+        1 => Signal { port: ((why >> 8) & 0xffff).to_u32(), value: (why >> 32).to_u32() }
+        2 => fail .ShutDown
+        3 => fail .TimedOut
+        _ => fail .Refused
+    }
+}
+
+pub fn Machine.freeze(mut m: Machine) -> Checkpoint needs { Kvm } fails { MachineError } {
+    let state: Vec<u8> = Vec.filled(Kvm.state_size(), 0)
+    if Kvm.save(m.vm, mut state[..]) == 0 { fail .Refused }
+    let fd = Kvm.freeze(m.vm)
+    if fd < 0 { fail .NoMemory }
+    Checkpoint { fd, state }
+}
+
+pub fn Checkpoint.fork(c: Checkpoint) -> Machine needs { Kvm } fails { MachineError } {
+    let vm = Kvm.create(MEMORY, c.fd)
+    if vm == 0 { fail .NoMemory }
+    if Kvm.load(vm, c.state[..]) == 0 { Kvm.free(vm); fail .Refused }
+    Machine { vm }
+}
+
+pub fn Checkpoint.close(move c: Checkpoint) needs { Kvm } {
+    match c { Checkpoint { fd, state: _ } => Kvm.close(fd) }
+}
