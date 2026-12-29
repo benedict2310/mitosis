@@ -1,0 +1,23 @@
+namespace linux
+
+test "a tile keeps every fourth pixel and the palette" {
+    let picture: Vec<u8> = Vec.filled(PICTURE, 0)
+    picture[4 * 320 + 8] = 7
+    picture[4 * 320 + 9] = 9
+    picture[PICTURE - 1] = 5
+    let tile: Vec<u8> = []
+    shrink(picture[..], mut tile)
+    assert tile.len() == TILE
+    assert tile[TILE_WIDTH + 2] == 7
+    assert tile[TILE_WIDTH + 3] == 0
+    assert tile[TILE - 1] == 5
+}
+
+test "a wish is refused while the game is busy with one" {
+    provide { Booth.Live() } {
+        assert wish(.Restart).status == 409
+        Booth.with({ mut s => s.phase = .Playing })
+        assert wish(.Restart).status == 200
+        assert wish(.Fork { back: 70, count: 200 }).status == 409
+    }
+}

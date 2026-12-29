@@ -1,0 +1,70 @@
+namespace linux
+
+/// A small picture of a future: every fourth pixel both ways, then the palette.
+pub const TILE_WIDTH: u64 = 80
+pub const TILE_HEIGHT: u64 = 50
+pub const TILE: u64 = TILE_WIDTH * TILE_HEIGHT + 768
+/// Frames between two pictures of a film.
+pub const FILM_STEP: u32 = 5
+pub const MAX_FUTURES: u32 = 400
+
+/// Shrinks a full picture to a tile and appends it.
+pub fn shrink(picture: [u8], mut out: Vec<u8>) {
+    for y in 0..TILE_HEIGHT { for x in 0..TILE_WIDTH { out.push(picture[y * 4 * 320 + x * 4]) } }
+    out.push_bytes(picture[SCREEN..PICTURE])
+}
+
+/// One future from its first frame to its last, a tile for every `FILM_STEP` frames and the last.
+pub struct Film { pub ending: Ending, pub tiles: Vec<u8> }
+
+/// Playing includes the moments after a death, until the player asks for something.
+@derive(Copy, Eq, Show)
+pub enum Phase { Booting, Playing, Forking }
+
+pub fn Phase.label(p: Phase) -> str { match p { .Booting => "booting", .Playing => "playing", .Forking => "forking" } }
+
+/// What the page can ask of the game.
+@derive(Copy, Eq, Show)
+pub enum Wish {
+    /// A new game from the start of the level.
+    Restart
+    /// Go back this many frames, and fork that many futures.
+    Fork { back: u32, count: u32 }
+    /// Carry on from the end of a future.
+    Take { future: u32 }
+}
+
+/// The futures of one moment, `from` frames into the past.
+pub struct Reel { pub id: u32, pub from: u64, pub back: u32, pub ms: u64, pub films: Vec<Film>, pub winner: Option<u32> }
+
+/// What the page and the game share.
+pub struct Stage {
+    pub phase: Phase
+    /// Keys the page holds down, and when it last asked for the game to run.
+    pub keys: u32
+    pub seen: u64
+    pub wish: Option<Wish>
+    /// The latest frame of the game, how many frames led to it, and how often it changed.
+    pub player: Player
+    pub played: u64
+    pub shown: u64
+    pub picture: Vec<u8>
+    pub reel: Reel
+    pub error: str
+}
+
+/// Shared by the threads that serve the page and play the game.
+shareable service Booth { fn with(f: |mut Stage| -> ()); }
+
+priv fn new_stage() -> std.sync.Shared<std.sync.Mutex<Stage>> {
+    let nobody = Player { frame: 0, playing: false, dead: false, health: 0, armor: 0, bullets: 0, kills: 0, monsters: 0, x: 0, y: 0, angle: 0 }
+    std.sync.Shared.new_mutex<Stage>(Stage {
+        phase: .Booting, keys: 0, seen: 0, wish: .None, player: nobody, played: 0, shown: 0, picture: Vec.filled(PICTURE, 0),
+        reel: Reel { id: 0, from: 0, back: 0, ms: 0, films: [], winner: .None }, error: "",
+    })
+}
+
+layer Booth.Live(): Booth {
+    let stage: std.sync.Shared<std.sync.Mutex<Stage>> = new_stage()
+    fn with(f: |mut Stage| -> ()) { std.sync.Shared.with_mutex(stage, f) }
+}

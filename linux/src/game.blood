@@ -1,0 +1,122 @@
+namespace linux
+
+/// The game runs only while the page keeps asking for it, and this long after.
+priv const PATIENCE: u64 = 500000000
+priv const FRAME: u64 = 1000000000 / 35
+
+/// Everything that led to the game on show. `keys` replays it from the start of the level, and
+/// `players` holds the player after each of those frames, to check the replay against.
+priv struct Past { priv keys: Vec<u32>, priv players: Vec<Player> }
+
+/// Plays `past` up to `length` frames from the start, and checks that it went the same way.
+priv fn Past.replay(p: Past, start: Frozen, length: u64) -> Doom needs { Kvm } fails { MachineError } {
+    let d = start.fork()?
+    let same = try {
+        for i in 0..length { d.play(p.keys[i])? }
+        length == 0 || d.player == p.players[length - 1]
+    } catch { e => { d.stop(); fail e } }
+    if !same { d.stop(); fail .Diverged }
+    d
+}
+
+priv fn publish(d: Doom, played: u64) needs { Booth, Kvm } fails { MachineError } {
+    let picture: Vec<u8> = Vec.filled(PICTURE, 0)
+    d.picture(mut picture[..])?
+    let player = d.player
+    Booth.with({ mut s => s.picture = picture.clone(); s.player = player; s.played = played; s.shown += 1 })
+}
+
+/// Goes back, forks the futures there, and puts their films on show.
+priv fn fork_at(p: Past, start: Frozen, back: u32, count: u32)
+    needs { Booth, Kvm, std.sys.Clock, std.tasks.Tasks } fails { MachineError }
+{
+    let from = p.keys.len() - back.to_u64()
+    let game = p.replay(start, from)?
+    let moment = try { game.freeze()? } catch { e => { game.stop(); fail e } }
+    game.stop()
+    defer { moment.close() }
+    let t = std.sys.Clock.now()
+    let films = futures_of(count).films(moment)?
+    let ms = (std.sys.Clock.now() - t) / 1000000
+    let endings: Vec<Ending> = []
+    for f in films { endings.push(f.ending) }
+    let winner = best(endings).map({ move e => e.future })
+    Booth.with({ mut s => s.reel = Reel { id: s.reel.id + 1, from, back, ms, films: films.clone(), winner } })
+}
+
+priv fn futures_of(count: u32) -> Futures { Futures { style: .Fighter, count, frames: 10 * RATE } }
+
+/// Its futures belong to a past that is gone.
+priv fn forget_reel() needs { Booth } {
+    Booth.with({ mut s => s.reel = Reel { id: s.reel.id, from: 0, back: 0, ms: 0, films: [], winner: .None } })
+}
+
+/// Makes a future's keys part of the past, and returns the game at its end.
+priv fn Past.take(mut p: Past, start: Frozen, future: u32) -> Doom needs { Booth, Kvm } fails { MachineError } {
+    let chosen: Option<(Ending, u64)> = .None
+    Booth.with({ mut s => for f in s.reel.films { if f.ending.future == future && f.ending.alive() { chosen = .Some((f.ending, s.reel.from)) } } })
+    let (ending, length) = chosen ?? fail .NoFuture
+    let d = p.replay(start, length)?
+    let keys = p.keys[0..length].to_vec()
+    let players = p.players[0..length].to_vec()
+    try {
+        for frame in 0..ending.frames {
+            let k = futures_of(1).style.keys(future, frame)
+            d.play(k)?
+            keys.push(k)
+            players.push(d.player)
+        }
+    } catch { e => { d.stop(); fail e } }
+    if d.player != ending.player { d.stop(); fail .Diverged }
+    p.keys = keys
+    p.players = players
+    forget_reel()
+    d
+}
+
+/// Runs the game at its own speed and does what the page asks, until `stop`.
+pub fn run_game(start: Frozen, stop: std.sync.Atomic<bool>)
+    needs { Booth, Kvm, std.sys.Clock, std.tasks.Tasks } fails { MachineError }
+{
+    let game = start.fork()?
+    let past = Past { keys: [], players: [] }
+    try {
+        publish(game, 0)?
+        Booth.with({ mut s => s.phase = .Playing })
+        let due = std.sys.Clock.now()
+        while !stop.load(.Acquire) {
+            let keys = 0u32
+            let seen = 0u64
+            let wish: Option<Wish> = .None
+            Booth.with({ mut s =>
+                keys = s.keys; seen = s.seen; wish = s.wish; s.wish = .None
+            })
+            if wish is .Some(w) {
+                let error = ""
+                try {
+                    match w {
+                        .Fork { back, count } => fork_at(past, start, std.num.min(back, past.keys.len().to_u32()), count)?
+                        .Take { future } => { let next = past.take(start, future)?; game.stop(); game = next }
+                        .Restart => { let next = start.fork()?; game.stop(); game = next; past = Past { keys: [], players: [] }; forget_reel() }
+                    }
+                } catch { e => error = e.text() }
+                publish(game, past.keys.len())?
+                Booth.with({ mut s => s.phase = .Playing; s.error = error.clone(); s.keys = 0; s.seen = 0 })
+                due = std.sys.Clock.now()
+                continue
+            }
+            let now = std.sys.Clock.now()
+            if now > seen + PATIENCE { std.sys.Clock.sleep(std.time.millis(5)); due = now; continue }
+            if now < due { std.sys.Clock.sleep(std.time.millis(1)); continue }
+            due = std.num.max(due + FRAME, now - 3 * FRAME)
+            // The dead press nothing: a key would restart the level, and the fall is not the past.
+            if game.player.dead { game.play(0)? } else {
+                game.play(keys)?
+                past.keys.push(keys)
+                past.players.push(game.player)
+            }
+            publish(game, past.keys.len())?
+        }
+    } catch { e => { game.stop(); fail e } }
+    game.stop()
+}

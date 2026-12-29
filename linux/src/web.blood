@@ -1,0 +1,174 @@
+namespace linux
+
+/// Keys held down, whether the game should run, and the last frame that the page has.
+@derive(Copy, std.Json)
+priv struct PlayAsk { keys: u32, running: bool, after: u64 }
+
+@derive(std.Json)
+priv struct PlayAnswer {
+    phase: str, shown: u64, played: u64, reel: u32, error: str
+    dead: bool, health: i32, armor: i32, bullets: i32, kills: i32
+}
+
+@derive(Copy, std.Json)
+priv struct ForkAsk { back: u32, count: u32 }
+
+@derive(Copy, std.Json)
+priv struct TakeAsk { future: u32 }
+
+@derive(Copy, std.Json)
+priv struct ReelAsk { id: u32 }
+
+@derive(Copy, std.Json)
+priv struct TilesAsk { id: u32, step: u32 }
+
+@derive(Copy, std.Json)
+priv struct FilmAnswer { future: u32, frames: u32, lived: bool, health: i32, kills: i32 }
+
+@derive(std.Json)
+priv struct ReelAnswer { id: u32, back: u32, ms: u64, step: u32, winner: Option<u32>, films: Vec<FilmAnswer> }
+
+@derive(std.Json)
+priv struct Said { text: str }
+
+/// The length of some JSON, the JSON, and then the picture if the page does not have it yet.
+priv fn play(ask: PlayAsk) -> Vec<u8> needs { Booth, std.sys.Clock } {
+    let out: Vec<u8> = []
+    let now = std.sys.Clock.now()
+    Booth.with({ mut s =>
+        s.keys = ask.keys & 511
+        s.seen = if ask.running { now } else { 0 }
+        let p = s.player
+        let head = std.json.encode(PlayAnswer {
+            phase: s.phase.label(), shown: s.shown, played: s.played, reel: s.reel.id, error: s.error.clone(),
+            dead: p.dead, health: p.health, armor: p.armor, bullets: p.bullets, kills: p.kills,
+        })
+        put_u32(mut out, head.len().to_u32())
+        out.push_bytes(head)
+        if s.shown != ask.after { out.push_bytes(s.picture[..]) }
+    })
+    out
+}
+
+priv fn put_u32(mut out: Vec<u8>, v: u32) {
+    let b: [u8; 4] = [0; 4]
+    std.bytes.store_u32_le_slice(mut b, 0, v)
+    out.push_bytes(b)
+}
+
+/// Leaves a wish for the game, unless it is busy with one.
+priv fn wish(w: Wish) -> http.Response needs { Booth } {
+    let taken = false
+    Booth.with({ mut s => if s.phase == .Playing && s.wish is .None { s.wish = .Some(w); s.phase = .Forking; s.error = ""; taken = true } })
+    if taken { http.Response.json(200, Said { text: "" }) } else { http.Response.json(409, Said { text: "the game is busy" }) }
+}
+
+priv fn reel(id: u32) -> http.Response needs { Booth } {
+    let found: Option<ReelAnswer> = .None
+    Booth.with({ mut s => if s.reel.id == id {
+        let films: Vec<FilmAnswer> = []
+        for f in s.reel.films {
+            let e = f.ending
+            films.push(FilmAnswer { future: e.future, frames: e.frames, lived: e.alive(), health: e.player.health, kills: e.player.kills })
+        }
+        found = .Some(ReelAnswer { id, back: s.reel.back, ms: s.reel.ms, step: FILM_STEP, winner: s.reel.winner, films })
+    } })
+    match found { .Some(r) => http.Response.json(200, r), .None => http.Response.json(404, Said { text: "those futures are gone" }) }
+}
+
+/// Tile `step` of every film that is that long: the future's place on the wall, then the tile.
+priv fn tiles(ask: TilesAsk) -> Vec<u8> needs { Booth } {
+    let out: Vec<u8> = []
+    Booth.with({ mut s => if s.reel.id == ask.id {
+        for i in 0..s.reel.films.len() {
+            let from = ask.step.to_u64() * TILE
+            let film = s.reel.films[i].tiles[..]
+            if from + TILE <= film.len() { put_u32(mut out, i.to_u32()); out.push_bytes(film[from..from + TILE]) }
+        }
+    } })
+    out
+}
+
+/// The page and its requests. Every request except the page itself needs `secret`, so other web
+/// sites open in the same browser cannot play.
+layer Arcade(secret: str): http.App needs { Booth, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Post, "/api/play", 1)?
+        b.add(.Post, "/api/restart", 2)?
+        b.add(.Post, "/api/fork", 3)?
+        b.add(.Post, "/api/take", 4)?
+        b.add(.Post, "/api/reel", 5)?
+        b.add(.Post, "/api/tiles", 6)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id == 0 {
+            return http.Response.bytes(200, std.bytes.of_str(DOOM_PAGE))
+                .with_content_type("text/html; charset=utf-8")
+                .with_header("Cache-Control", "no-store")
+                .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        }
+        let given = req.bearer() ?? ""
+        if !std.crypto.ct_eq(std.hash.blake3(given), std.hash.blake3(secret)) { return http.Response.json(401, Said { text: "open the address that linux printed" }) }
+        try {
+            match req.route_id {
+                1 => http.Response.bytes(200, play(req.json<PlayAsk>()?))
+                2 => wish(.Restart)
+                3 => {
+                    let ask = req.json<ForkAsk>()?
+                    if ask.count == 0 || ask.count > MAX_FUTURES { return http.Response.json(400, Said { text: "a wall has 1 to $MAX_FUTURES futures" }) }
+                    wish(.Fork { back: ask.back, count: ask.count })
+                }
+                4 => wish(.Take { future: req.json<TakeAsk>()?.future })
+                5 => reel(req.json<ReelAsk>()?.id)
+                _ => http.Response.bytes(200, tiles(req.json<TilesAsk>()?))
+            }
+        } catch { http.Answered { answer } => answer }
+    }
+}
+
+/// Serves the page and plays the game until the game fails, which returns the exit code.
+pub fn serve_doom(at: str, kernel: Vec<u8>, initrd: Vec<u8>) -> u8
+    needs { Kvm, std.sys.Host, std.sys.Random, std.tasks.Tasks } fails { std.os.Errno, std.sys.IoError, BadListen }
+{
+    let addr = try { std.sys.SocketAddr.parse(at)? } catch { _ => fail BadListen { why: "addresses look like 127.0.0.1:7160" } }
+    if !at.starts_with("127.") && !at.starts_with("[::1]") { fail BadListen { why: "only this computer may open the game" } }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer { std.sys.Net.close_quiet(move listener) }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let secret = std.enc.hex_str(std.sys.Random.bytes(16)?[..])
+    std.sys.Stdio.write_out("open http://$at/#$secret\n")?
+    provide { Booth.Live() } {
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let game = fork { try { boot_and_play(kernel, initrd, stop)? } catch { e => {
+                std.sys.Stdio.eprintln("linux: ${e.text()}")
+                stop.store(true, .Release)
+            } } }
+            defer { stop.store(true, .Release); game.join_ok() }
+            provide { Arcade(secret) } {
+                try { http.serve_on(listener, http.ServeOptions { tick_ms: .Some(200) }, |_: u64| -> http.TickAction { if stop.load(.Acquire) { .Stop } else { .Continue } })? } catch {
+                    std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+                    _ => fail BadListen { why: "two requests have the same address" }
+                }
+            }
+        }
+    }
+    2
+}
+
+priv fn boot_and_play(kernel: [u8], initrd: [u8], stop: std.sync.Atomic<bool>)
+    needs { Booth, Kvm, std.sys.Clock, std.tasks.Tasks } fails { MachineError }
+{
+    let log: Vec<u8> = []
+    let first = Doom.boot(kernel, initrd, mut log)?
+    // The first picture is still half of the title fading out.
+    let start = try { first.play(0)?; first.play(0)?; first.freeze()? } catch { e => { first.stop(); fail e } }
+    first.stop()
+    defer { start.close() }
+    run_game(start, stop)?
+}
+
+pub struct BadListen { pub why: str }
