@@ -30,7 +30,8 @@ priv fn publish(d: Doom, played: u64) needs { Booth, Kvm } fails { MachineError 
 priv fn fork_at(p: Past, start: Frozen, back: u32, count: u32)
     needs { Booth, Kvm, std.sys.Clock, std.tasks.Tasks } fails { MachineError }
 {
-    let game = p.replay(start, p.keys.len() - back.to_u64())?
+    let from = p.keys.len() - back.to_u64()
+    let game = p.replay(start, from)?
     let moment = try { game.freeze()? } catch { e => { game.stop(); fail e } }
     game.stop()
     defer { moment.close() }
@@ -40,17 +41,21 @@ priv fn fork_at(p: Past, start: Frozen, back: u32, count: u32)
     let endings: Vec<Ending> = []
     for f in films { endings.push(f.ending) }
     let winner = best(endings).map({ move e => e.future })
-    Booth.with({ mut s => s.reel = Reel { id: s.reel.id + 1, back, ms, films: films.clone(), winner } })
+    Booth.with({ mut s => s.reel = Reel { id: s.reel.id + 1, from, back, ms, films: films.clone(), winner } })
 }
 
 priv fn futures_of(count: u32) -> Futures { Futures { style: .Fighter, count, frames: 10 * RATE } }
 
+/// Its futures belong to a past that is gone.
+priv fn forget_reel() needs { Booth } {
+    Booth.with({ mut s => s.reel = Reel { id: s.reel.id, from: 0, back: 0, ms: 0, films: [], winner: .None } })
+}
+
 /// Makes a future's keys part of the past, and returns the game at its end.
 priv fn Past.take(mut p: Past, start: Frozen, future: u32) -> Doom needs { Booth, Kvm } fails { MachineError } {
-    let chosen: Option<(Ending, u32)> = .None
-    Booth.with({ mut s => for f in s.reel.films { if f.ending.future == future && f.ending.alive() { chosen = .Some((f.ending, s.reel.back)) } } })
-    let (ending, back) = chosen ?? fail .NoFuture
-    let length = p.keys.len() - back.to_u64()
+    let chosen: Option<(Ending, u64)> = .None
+    Booth.with({ mut s => for f in s.reel.films { if f.ending.future == future && f.ending.alive() { chosen = .Some((f.ending, s.reel.from)) } } })
+    let (ending, length) = chosen ?? fail .NoFuture
     let d = p.replay(start, length)?
     let keys = p.keys[0..length].to_vec()
     let players = p.players[0..length].to_vec()
@@ -65,7 +70,7 @@ priv fn Past.take(mut p: Past, start: Frozen, future: u32) -> Doom needs { Booth
     if d.player != ending.player { d.stop(); fail .Diverged }
     p.keys = keys
     p.players = players
-    Booth.with({ mut s => s.reel = Reel { id: s.reel.id, back: 0, ms: 0, films: [], winner: .None } })
+    forget_reel()
     d
 }
 
@@ -92,7 +97,7 @@ pub fn run_game(start: Frozen, stop: std.sync.Atomic<bool>)
                     match w {
                         .Fork { back, count } => fork_at(past, start, std.num.min(back, past.keys.len().to_u32()), count)?
                         .Take { future } => { let next = past.take(start, future)?; game.stop(); game = next }
-                        .Restart => { let next = start.fork()?; game.stop(); game = next; past = Past { keys: [], players: [] } }
+                        .Restart => { let next = start.fork()?; game.stop(); game = next; past = Past { keys: [], players: [] }; forget_reel() }
                     }
                 } catch { e => error = e.text() }
                 publish(game, past.keys.len())?

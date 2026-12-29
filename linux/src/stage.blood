@@ -34,8 +34,8 @@ pub enum Wish {
     Take { future: u32 }
 }
 
-/// The futures of one moment.
-pub struct Reel { pub id: u32, pub back: u32, pub ms: u64, pub films: Vec<Film>, pub winner: Option<u32> }
+/// The futures of one moment, `from` frames into the past.
+pub struct Reel { pub id: u32, pub from: u64, pub back: u32, pub ms: u64, pub films: Vec<Film>, pub winner: Option<u32> }
 
 /// What the page and the game share.
 pub struct Stage {
@@ -60,7 +60,7 @@ priv fn new_stage() -> std.sync.Shared<std.sync.Mutex<Stage>> {
     let nobody = Player { frame: 0, playing: false, dead: false, health: 0, armor: 0, bullets: 0, kills: 0, monsters: 0, x: 0, y: 0, angle: 0 }
     std.sync.Shared.new_mutex<Stage>(Stage {
         phase: .Booting, keys: 0, seen: 0, wish: .None, player: nobody, played: 0, shown: 0, picture: Vec.filled(PICTURE, 0),
-        reel: Reel { id: 0, back: 0, ms: 0, films: [], winner: .None }, error: "",
+        reel: Reel { id: 0, from: 0, back: 0, ms: 0, films: [], winner: .None }, error: "",
     })
 }
 
