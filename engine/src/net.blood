@@ -26,7 +26,8 @@ pub const FORK: u8 = 11
 pub const SHARE: u8 = 12
 pub const REPLAY: u8 = 13
 const IMAGE: u8 = 14
-priv const MAX_JOBS: u64 = 16
+/// Enough for four swarms at once.
+priv const MAX_JOBS: u64 = 64
 priv const REPLY: u8 = 100
 priv const REFUSAL: u8 = 101
 
@@ -103,7 +104,7 @@ pub fn call(key: [u8; 32], to: str, kind: u8, body: [u8], timeout: u64) -> Vec<u
 }
 
 /// Sends one request on a new connection, on which `read_answer` waits for the reply.
-fn send_request(key: [u8; 32], to: str, kind: u8, body: [u8], end: u64) -> std.os.Fd
+priv fn send_request(key: [u8; 32], to: str, kind: u8, body: [u8], end: u64) -> std.os.Fd
     needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
 {
     let now = std.sys.Clock.now()
@@ -111,13 +112,19 @@ fn send_request(key: [u8; 32], to: str, kind: u8, body: [u8], end: u64) -> std.o
     let addr = try { std.sys.SocketAddr.parse(to)? } catch { _ => fail refuse("addresses look like 10.0.0.1:7000") }
     let limit = std.os.Timespec { sec: (wait / SECOND).to_i64(), nsec: (wait % SECOND).to_i64() }
     let fd = try { std.sys.Net.connect(addr, .Some(limit))? } catch { _ => fail broken("no connection to $to") }
-    let out: Vec<u8> = [kind]
-    out.push_bytes(body)
     try {
         try { std.sys.Net.set_nonblocking(fd, true)? } catch { _ => fail broken("connection lost") }
-        send_frame(fd, key, out[..], end)?
+        send_kind(fd, key, kind, body, end)?
     } catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
     fd
+}
+
+fn send_kind(fd: std.os.Fd, key: [u8; 32], kind: u8, body: [u8], end: u64)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { WireError }
+{
+    let out: Vec<u8> = [kind]
+    out.push_bytes(body)
+    send_frame(fd, key, out[..], end)?
 }
 
 fn read_answer(fd: std.os.Fd, key: [u8; 32], end: u64) -> Vec<u8>
@@ -324,10 +331,20 @@ priv fn Node.keep_up(mut n: Node) needs { Guest, Cluster, std.sys.Stdio } fails 
 /// A share of a swarm in progress. `fd` gets the outcomes when all are done.
 priv linear struct Job { priv fd: std.os.Fd, priv share: Share, priv done: Vec<Outcome> }
 
+/// Whether a caller that is owed an answer hung up. It sends nothing more until then.
+priv fn called_off(fd: std.os.Fd) -> bool needs { std.os.Libc, std.sys.Clock } {
+    try { wait_ready(fd, std.os.POLLIN, 0)? } catch {
+        WireError.Unreachable { .. } | WireError.Refused { .. } | WireError.Malformed | WireError.Unauthenticated => true
+    }
+}
+
 /// Runs a few futures of the oldest share, and answers once it is finished.
 priv fn Node.work(mut n: Node, mut jobs: Vec<Job>, key: [u8; 32])
     needs { Guest, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks }
 {
+    while jobs.len() > 0 && called_off(jobs[0].fd) {
+        if jobs.try_remove(0) is .Some(job) { match job { Job { fd, .. } => std.sys.Net.close_quiet(move fd) } }
+    }
     if jobs.len() == 0 { return }
     let failure: Option<str> = .None
     try {

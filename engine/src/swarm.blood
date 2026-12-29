@@ -69,7 +69,7 @@ pub fn Swarm.run_one(s: Swarm, c: Checkpoint, future: u32, mut out: Vec<u8>) -> 
 pub fn Swarm.run(s: Swarm, c: Checkpoint) -> Vec<Outcome> needs { Guest, std.tasks.Tasks } {
     let futures: Vec<u32> = []
     for i in 0..s.count { futures.push(s.start + i) }
-    std.tasks.par_map_dynamic(futures[..], 16, { future: u32 => s.outcome(c, future) })
+    std.tasks.par_map_dynamic(futures[..], std.num.clamp(s.count.to_u64() / (4 * std.tasks.Tasks.width()), 1, 16), { future: u32 => s.outcome(c, future) })
 }
 
 priv fn Swarm.outcome(s: Swarm, c: Checkpoint, future: u32) -> Outcome needs { Guest } {

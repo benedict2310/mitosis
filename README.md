@@ -2,7 +2,7 @@
 
 A cluster that forks, moves and rewinds running [BloodOS](https://github.com/x-ryoppippi/bloodos) machines, written in [Blood](https://github.com/anomalyco/blood). The full plan is in [docs/design.md](docs/design.md).
 
-The fork engine (step 1) works, and a running machine can move between two nodes (step 2). The move has been tested between two computers, from a Mac to a Linux VM. Swarms across nodes and the control plane are not built yet.
+Machines can fork, move between nodes, and restart on another node when theirs dies, and one command spreads a fork across all nodes. All of this has been tested between a Mac and a Linux VM. The live wall for the demo is not built yet.
 
 ## Try it
 
@@ -69,7 +69,7 @@ With a directory and any number of nodes running, start a machine that has the p
 ./build/mitosis fork --node 127.0.0.1:7101 buggy
 ```
 
-This runs 10,000 futures across all live nodes, reports the one that crashes, and replays it on each node. The original machine goes on undisturbed. `scripts/check_swarm.sh build/mitosis` does this with four nodes and kills one partway through a larger swarm.
+This runs 10,000 futures across all live nodes, reports the one that crashes, and replays it on each node. The original machine goes on undisturbed. `scripts/check_swarm.sh build/mitosis` does this with four nodes and kills one and freezes another partway through a larger swarm.
 
 ## Lose a node
 

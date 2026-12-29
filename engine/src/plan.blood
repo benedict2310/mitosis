@@ -1,0 +1,106 @@
+namespace mitosis
+
+/// Shares a node has at once, so that it can start the next without waiting for the network.
+priv const QUEUE: u64 = 8
+/// Shares a node may take over from others once there are no new ones.
+priv const RESCUE: u64 = 2
+/// Failures in a row, each after a longer pause, before a node is given up.
+priv const MAX_STRIKES: u32 = 4
+const PAUSE: u64 = 250000000
+
+/// A node that takes part in a swarm. `ran` counts the futures whose results it gave first.
+pub struct Worker { pub at: str, pub ran: u32, priv strikes: u32, priv retry_at: u64 }
+
+/// One share handed to one node, both by number.
+@derive(Copy, Eq, Show)
+struct Task { share: u64, node: u64 }
+
+/// Decides which node runs which share of a swarm of `count` futures.
+struct Plan { workers: Vec<Worker>, priv count: u32, priv fresh: u64, priv again: Vec<u64>, priv out: Vec<Task>, priv left: u64 }
+
+fn Plan.new(nodes: Vec<str>, count: u32) -> Plan {
+    let workers: Vec<Worker> = []
+    for at in nodes { workers.push(Worker { at: at.clone(), ran: 0, strikes: 0, retry_at: 0 }) }
+    Plan { workers, count, fresh: 0, again: [], out: [], left: shares(count) }
+}
+
+priv fn shares(count: u32) -> u64 { (count.to_u64() + MAX_SHARE.to_u64() - 1) / MAX_SHARE.to_u64() }
+
+/// The first future of a share, counted from the start of the swarm, and how many it has.
+fn Plan.range(p: Plan, share: u64) -> (u32, u32) {
+    let at = share.to_u32() * MAX_SHARE
+    (at, std.num.min(p.count - at, MAX_SHARE))
+}
+
+fn Plan.done(p: Plan) -> bool { p.left == 0 }
+
+/// Whether nothing more can come. A node that was given up may still answer for a share it has.
+fn Plan.stuck(p: Plan) -> bool { p.out.len() == 0 && p.workers.all({ w: Worker => w.strikes >= MAX_STRIKES }) }
+
+priv fn Plan.queued(p: Plan, node: u64) -> u64 {
+    let n = 0u64
+    for t in p.out { if t.node == node { n += 1 } }
+    n
+}
+
+priv fn Plan.copies(p: Plan, share: u64) -> u64 {
+    let n = 0u64
+    for t in p.out { if t.share == share { n += 1 } }
+    n
+}
+
+/// The share on the fewest other nodes. Of those, the last one handed out is the least likely to
+/// have begun.
+priv fn Plan.rescue(p: Plan, node: u64) -> Option<u64> {
+    let best: Option<(u64, u64)> = .None
+    let i = p.out.len()
+    while i > 0 {
+        i -= 1
+        let share = p.out[i].share
+        if p.out.any({ t: Task => t.share == share && t.node == node }) { continue }
+        let copies = p.copies(share)
+        if best is .Some((_, least)) && least <= copies { continue }
+        best = .Some((share, copies))
+    }
+    let (share, _) = best ?? return .None
+    .Some(share)
+}
+
+/// The next share to hand out, to the node with the least to do.
+fn Plan.next(mut p: Plan, now: u64) -> Option<Task> {
+    let best: Option<(u64, u64)> = .None
+    for i in 0..p.workers.len() {
+        let queued = p.queued(i)
+        if p.workers[i].strikes >= MAX_STRIKES || p.workers[i].retry_at > now || queued >= QUEUE { continue }
+        if best is .Some((_, least)) && least <= queued { continue }
+        best = .Some((i, queued))
+    }
+    let (node, queued) = best ?? return .None
+    let share = 0u64
+    if p.again.len() > 0 { share = p.again.pop() ?? return .None }
+    else if p.fresh < shares(p.count) { share = p.fresh; p.fresh += 1 }
+    else if queued < RESCUE { share = p.rescue(node) ?? return .None }
+    else { return .None }
+    p.out.push(Task { share, node })
+    .Some(Task { share, node })
+}
+
+/// Takes in a result. The same share may still be out to another node, which no longer matters.
+fn Plan.landed(mut p: Plan, t: Task) {
+    let (_, count) = p.range(t.share)
+    p.workers[t.node].ran += count
+    p.workers[t.node].strikes = 0
+    p.out = p.out.filter({ o: Task => o.share != t.share })
+    p.left -= 1
+}
+
+/// Takes in a failure. True when that makes the node one to give up.
+fn Plan.failed(mut p: Plan, t: Task, now: u64) -> bool {
+    p.out = p.out.filter({ o: Task => o != t })
+    if p.copies(t.share) == 0 { p.again.push(t.share) }
+    // One lost network link can end every share a node has. That counts once.
+    if p.workers[t.node].retry_at > now || p.workers[t.node].strikes >= MAX_STRIKES { return false }
+    p.workers[t.node].strikes += 1
+    p.workers[t.node].retry_at = now + (PAUSE << p.workers[t.node].strikes)
+    p.workers[t.node].strikes == MAX_STRIKES
+}
