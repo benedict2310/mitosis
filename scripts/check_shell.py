@@ -76,6 +76,9 @@ def main():
     if not done.stdout.endswith("\nwent on in 1: exit 0: after\n115\n"):
         bad = True
         print("the copy of the first command that worked did not go on from where it was")
+    if "0 exit 0: hi" not in run(linux, "umount /proc", ["echo hi"], "true").stdout:
+        bad = True
+        print("a machine without /proc lost its output")
     if run(linux, "exit 4", ["true"], "true").returncode != 1 or run(linux, "true", ["false"], "true").returncode != 1:
         bad = True
         print("a failed setup, or no command that worked, has to exit with 1")
