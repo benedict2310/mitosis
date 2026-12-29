@@ -4,6 +4,8 @@ priv const LOOK: u64 = 1000000000
 /// How long a node may take to receive a moment. One that needs longer would hold up the fork.
 priv const HURRY: u64 = 2000000000
 priv const SEND: u64 = 20000000000
+/// The longest pause before the whole level is sent again to a node that did not take it.
+priv const LONG_PAUSE: u64 = 128000000000
 
 /// The nodes that play futures for this game, and the start of the level they need for it.
 pub struct Crew { priv key: [u8; 32], priv nodes: Vec<str>, priv id: [u8; 32], priv start: Vec<u8> }
@@ -24,9 +26,10 @@ priv fn Crew.holds(c: Crew, node: str) -> bool needs { std.os.Libc, std.sys.Cloc
     link.call(c.key, node, HOLDS, c.id, LOOK)?[..].eq([1])
 }
 
-/// Gives `node` the start of the level, unless it has it or the game stops.
-priv fn Crew.equip(c: Crew, node: str, stop: std.sync.Atomic<bool>) needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError } {
+/// Gives `node` the start of the level, unless it has it or the game stops. `sending` tells whether it began.
+priv fn Crew.equip(c: Crew, node: str, stop: std.sync.Atomic<bool>, mut sending: bool) needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { link.WireError } {
     if c.holds(node)? { return }
+    sending = true
     let at = 0u64
     while at < c.start.len() && !stop.load(.Acquire) {
         let end = std.num.min(at + PART, c.start.len())
@@ -45,11 +48,17 @@ priv fn Crew.supply(c: Crew, node: str, stop: std.sync.Atomic<bool>)
     needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Stdio }
 {
     let last = ""
+    let pause = LOOK
     while !stop.load(.Acquire) {
-        let state = try { c.equip(node, stop)?; "is ready" } catch { e => "cannot help: ${e.text()}" }
+        let sending = false
+        let state = try { c.equip(node, stop, mut sending)?; pause = LOOK; "is ready" } catch { e => {
+            if sending { pause = std.num.min(pause * 2, LONG_PAUSE) }
+            "cannot help: ${e.text()}"
+        } }
         if state != last && !stop.load(.Acquire) { link.note("$node $state") }
         last = state
-        std.sys.Clock.sleep(std.time.nanos(LOOK))
+        let end = std.sys.Clock.now() + pause
+        while std.sys.Clock.now() < end && !stop.load(.Acquire) { std.sys.Clock.sleep(std.time.nanos(LOOK / 10)) }
     }
 }
 

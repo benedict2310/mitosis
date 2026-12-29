@@ -73,7 +73,7 @@ priv fn Helper.take_part(mut h: Helper, mut f: link.Fields, now: u64) needs { Kv
     let part = f.rest()
     if whole > MAX_BASE { fail link.refuse("the machine is too large") }
     if at == 0 { h.make_room(id, now)?; h.arriving = id; h.parts = Vec.with_capacity(whole) }
-    if h.arriving != id || h.parts.len() != at || part.len() > whole - at { fail link.refuse("a part of the machine is missing") }
+    if h.arriving != id || h.parts.len() != at || at > whole || part.len() > whole - at { fail link.refuse("a part of the machine is missing") }
     h.parts.push_bytes(part[..])
     h.moved = now
     if h.parts.len() < whole { return }
