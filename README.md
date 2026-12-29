@@ -111,7 +111,17 @@ future 94 lived with 7 health and 1 more kills; played again it ended the same
 
 From two seconds before each of 12 deaths, 1 to 73 of 200 futures lived. From one second before, only 6 of the 12 had any that did.
 
-These machines can't yet move between nodes or appear on the wall. The exit code is 0 when a future lives and repeats, 1 when none lives, and 2 on an error.
+These machines can't yet move between nodes. The exit code is 0 when a future lives and repeats, 1 when none lives, and 2 on an error.
+
+### Play it in a browser
+
+```sh
+./build/linux --kernel build/doom/vmlinux --initrd build/doom/initrd --listen 127.0.0.1:7160
+```
+
+Open the address it prints and play. When you die, choose how far to go back. The game is played again from your recorded keys up to that moment, checked against what you saw, and forked into 200 Linux machines. The wall shows their next ten seconds at normal speed, after they have all been computed. Click a green future to carry on playing from its end. If nobody lived, go back further.
+
+The game pauses when you leave the page. One browser can play at a time. `scripts/check_doom.py` plays the whole loop without a browser.
 
 ## Lose a node
 
@@ -136,7 +146,7 @@ The model check explores millions of states, so it needs the release build and t
 | `engine/src` | The engine, nodes, directory, command line and wall |
 | `engine/src/ownership.blood` | The rules for who may run a machine, and their model check beside it |
 | `engine/c/guest.c` | Copy-on-write guest memory, which needs `mmap` |
-| `linux/src` | Linux machines, Doom's controls, and futures of a game |
+| `linux/src` | Linux machines, Doom's controls, futures of a game, and the playable page |
 | `linux/c/kvm.c` | The KVM calls they need |
 | `scripts/build_doom.sh`, `guest/doom` | The Linux kernel and Doom that run in those machines |
 | `vendor/bloodos` | Pinned BloodOS interpreter |

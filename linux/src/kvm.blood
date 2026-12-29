@@ -21,7 +21,20 @@ pub shareable extern service Kvm {
 }
 
 @derive(Copy, Eq, Show)
-pub enum MachineError { NoKvm, NoMemory, BadImage, BadAddress, Refused, ShutDown, TimedOut }
+pub enum MachineError { NoKvm, NoMemory, BadImage, BadAddress, Refused, ShutDown, TimedOut, Diverged, NoFuture }
+
+pub fn MachineError.text(e: MachineError) -> str {
+    match e {
+        .NoKvm => "this computer has no usable /dev/kvm"
+        .TimedOut => "the machine hung"
+        .ShutDown => "the machine shut down"
+        .BadImage => "the kernel or initrd cannot run here"
+        .NoMemory => "out of memory or file handles"
+        .BadAddress | .Refused => "KVM refused a request"
+        .Diverged => "the replay went differently from the game"
+        .NoFuture => "no such living future"
+    }
+}
 
 /// One running Linux machine. `stop` frees it.
 pub linear struct Machine { priv vm: u64 }

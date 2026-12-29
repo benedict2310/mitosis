@@ -66,6 +66,37 @@ pub fn Futures.try_one(f: Futures, from: Frozen, future: u32) -> std.Result<Endi
     } catch { e => .Err(e) }
 }
 
+/// Like `run`, with a film of each future.
+pub fn Futures.films(f: Futures, from: Frozen) -> Vec<Film> needs { Kvm, std.tasks.Tasks } fails { MachineError } {
+    let numbers: Vec<u32> = []
+    for i in 0..f.count { numbers.push(f.start + i) }
+    let done = std.tasks.par_map_dynamic(numbers[..], 1, { n: u32 => f.try_film(from, n) })
+    let films: Vec<Film> = []
+    for r in done { match r { .Ok(film) => films.push(film.clone()), .Err(e) => fail e } }
+    films
+}
+
+priv fn Futures.try_film(f: Futures, from: Frozen, future: u32) -> std.Result<Film, MachineError> needs { Kvm } {
+    try {
+        let d = from.fork()?
+        let tiles: Vec<u8> = []
+        let picture: Vec<u8> = Vec.filled(PICTURE, 0)
+        let frame = 0u32
+        try {
+            while true {
+                let over = frame == f.frames || d.player.dead
+                if over || frame % FILM_STEP == 0 { d.picture(mut picture[..])?; shrink(picture[..], mut tiles) }
+                if over { break }
+                d.play(f.style.keys(future, frame))?
+                frame += 1
+            }
+        } catch { e => { d.stop(); fail e } }
+        let ending = Ending { future, frames: frame, player: d.player, screen: std.bytes.load_u64_le(std.hash.blake3(picture[..]), 0) }
+        d.stop()
+        .Ok(Film { ending, tiles })
+    } catch { e => .Err(e) }
+}
+
 /// Plays one future and keeps the game, to look at or to carry on playing.
 pub fn Futures.play(f: Futures, from: Frozen, future: u32) -> (Doom, u32) needs { Kvm } fails { MachineError } {
     let d = from.fork()?

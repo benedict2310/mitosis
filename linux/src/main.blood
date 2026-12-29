@@ -7,6 +7,7 @@ priv struct Args {
     @cli.Command(default: "200", value_name: "N", help: "futures to fork") futures: u32,
     @cli.Command(default: "70", value_name: "N", help: "frames before the death to fork from; 35 are one second") before: u32,
     @cli.Command(default: "350", value_name: "N", help: "frames a future has to survive") frames: u32,
+    @cli.Command(value_name: "ADDR", help: "serve the playable game here instead, such as 127.0.0.1:7160") listen: Option<str>,
 }
 
 /// Careless players to try until one dies, and how long each gets.
@@ -19,9 +20,10 @@ priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.s
 
 /// Lets careless players die, returns to shortly before one death, and looks for a way to live.
 priv fn run(a: Args) -> u8
-    needs { Kvm, std.sys.Host, std.tasks.Tasks } fails { MachineError, std.sys.IoError }
+    needs { Kvm, std.sys.Host, std.sys.Random, std.tasks.Tasks } fails { MachineError, std.os.Errno, std.sys.IoError, BadListen }
 {
     open_kvm()?
+    if a.listen is .Some(at) { return serve_doom(at, std.sys.Fs.read(a.kernel)?, std.sys.Fs.read(a.initrd)?)? }
     let log: Vec<u8> = []
     let t = std.sys.Clock.now()
     let first = Doom.boot(std.sys.Fs.read(a.kernel)?[..], std.sys.Fs.read(a.initrd)?[..], mut log)?
@@ -61,16 +63,13 @@ priv fn run(a: Args) -> u8
 priv fn complain(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("linux: $message"); 2 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { Kvm, std.tasks.PoolTasks } {
+    provide { Kvm, std.sys.Random.Live, std.tasks.PoolTasks } {
         let args: Args = try { cli.try_parse_env_as<Args>("linux", "")? } catch { u => return cli.report(u) }
         try { run(args)? } catch {
-            MachineError.NoKvm => complain("this computer has no usable /dev/kvm")
-            MachineError.TimedOut => complain("the machine hung")
-            MachineError.ShutDown => complain("the machine shut down")
-            MachineError.BadImage => complain("the kernel or initrd cannot run here")
-            MachineError.NoMemory => complain("out of memory or file handles")
-            MachineError.BadAddress | MachineError.Refused => complain("KVM refused a request")
             std.sys.IoError { kind, path } => complain("$kind $path")
+            std.os.Errno { code } => complain("system error $code")
+            BadListen { why } => complain(why)
+            e => complain(e.text())
         }
     }
 }

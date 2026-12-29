@@ -1,0 +1,305 @@
+namespace linux
+
+/// The page that `linux --listen` serves. It loads nothing from anywhere else.
+const DOOM_PAGE: str = r##"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Doom multiverse</title>
+<style>
+:root { color-scheme: dark; --bg: #08090b; --line: #2a2d33; --text: #f1f1ee; --soft: #a3a6ad; --life: #58e08a; --death: #ff4b3e; }
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, sans-serif; overflow: hidden; }
+header, footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; padding: 10px 20px; min-height: 54px; }
+h1 { margin: 0; font-size: 17px; }
+#say { color: var(--soft); flex: 1; }
+#say.bad { color: var(--death); }
+main { flex: 1; min-height: 0; position: relative; display: grid; place-items: center; padding: 0 20px; }
+canvas { image-rendering: pixelated; }
+#game { height: 100%; max-width: 100%; aspect-ratio: 4 / 3; background: #000; }
+#wall { max-width: 100%; max-height: 100%; cursor: pointer; }
+#over { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 16px; text-align: center; background: #08090bb8; pointer-events: none; }
+#row { pointer-events: auto; }
+#big { font-size: clamp(38px, 7vw, 92px); font-weight: 800; line-height: 1; letter-spacing: -.02em; }
+#big.death { color: var(--death); }
+#big.life { color: var(--life); }
+#small { max-width: 620px; font-size: 18px; }
+button, select { font: inherit; color: inherit; background: #16181c; border: 1px solid var(--line); border-radius: 7px; padding: 7px 14px; }
+button { cursor: pointer; }
+button:hover:enabled { border-color: var(--soft); }
+button:disabled { opacity: .45; cursor: default; }
+button.main { background: var(--life); border-color: var(--life); color: #04140a; font-weight: 700; font-size: 18px; padding: 11px 24px; }
+:focus-visible { outline: 2px solid var(--life); outline-offset: 2px; }
+#game:focus-visible { outline: none; }
+#row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: center; }
+#score { display: flex; gap: 26px; align-items: baseline; font-variant-numeric: tabular-nums; }
+#score b { font-size: 30px; }
+#alive { color: var(--life); }
+#dead { color: var(--death); }
+kbd { font: 13px ui-monospace, monospace; border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; color: var(--text); }
+footer { color: var(--soft); }
+[hidden] { display: none !important; }
+</style>
+<header>
+  <h1>Doom multiverse</h1>
+  <span id="say" role="status">Starting</span>
+  <div id="score" hidden><span><b id="alive">0</b> alive</span><span><b id="dead">0</b> dead</span><span><b id="clock">0.0</b> s</span></div>
+  <button id="skip" hidden>Skip to the end</button>
+  <button id="freeze">Freeze and fork now</button>
+  <button id="restart">New game</button>
+</header>
+<main>
+  <canvas id="game" width="320" height="200" tabindex="0" aria-label="Doom"></canvas>
+  <canvas id="wall" hidden aria-label="Every future, playing at once"></canvas>
+  <div id="over"><div id="big">Loading</div><div id="small"></div><div id="row">
+    <label id="ago">Go back <select id="back"><option value="35">1 second</option><option value="70" selected>2 seconds</option><option value="105">3 seconds</option><option value="175">5 seconds</option><option value="350">10 seconds</option></select></label>
+    <button id="go" class="main"></button></div></div>
+</main>
+<footer><span><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> move</span><span><kbd>&larr;</kbd> <kbd>&rarr;</kbd> turn</span><span><kbd>Space</kbd> shoot</span><span><kbd>E</kbd> open</span><span><kbd>Shift</kbd> run</span></footer>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const RATE = 35, FUTURES = 200, TILE = 80 * 50 + 768;
+const KEYS = { KeyW: 1, ArrowUp: 1, KeyS: 2, ArrowDown: 2, ArrowLeft: 4, ArrowRight: 8, KeyA: 16, KeyD: 32, Space: 64, KeyE: 128, ShiftLeft: 256, ShiftRight: 256 };
+
+let key = location.hash.slice(1);
+if (key) { sessionStorage.setItem('doom', key); history.replaceState(null, '', location.pathname); }
+else key = sessionStorage.getItem('doom') || '';
+
+async function send(what, body) {
+  const r = await fetch('api/' + what, { method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (r.ok) return r;
+  const answer = await r.json().catch(() => ({}));
+  throw new Error(answer.text || answer.title || 'the request failed');
+}
+const say = (text, bad) => { $('say').textContent = text; $('say').className = bad ? 'bad' : ''; };
+const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+
+// loading, ready, playing, dead, forking, wall, chosen
+let mode = 'loading', action = null, held = 0, shown = 0, last = null, count = 0;
+
+function overlay(big, small, button, run, kind, pick) {
+  $('over').hidden = false; $('over').style.background = '';
+  $('big').textContent = big; $('big').className = kind || '';
+  $('small').textContent = small || '';
+  $('go').hidden = !button; $('go').textContent = button || '';
+  $('ago').hidden = !pick;
+  action = button ? run : null;
+}
+function enter(next) {
+  mode = next; held = 0;
+  const wall = next === 'wall' || next === 'chosen';
+  $('game').hidden = wall; $('wall').hidden = !wall; $('score').hidden = !wall;
+  $('skip').hidden = next !== 'wall';
+  $('freeze').disabled = next !== 'playing';
+  $('restart').disabled = next === 'forking' || next === 'loading';
+  if (next === 'playing') { $('over').hidden = true; action = null; $('game').focus(); say('Every key you press is recorded.'); }
+}
+function ready(big, small, button) { enter('ready'); overlay(big, small, button, countdown); }
+
+async function countdown() {
+  const mine = ++count;
+  for (const n of [3, 2, 1]) {
+    overlay(n, '', null);
+    await new Promise(r => setTimeout(r, 600));
+    if (mine !== count) return;
+  }
+  enter('playing');
+}
+
+// The game: asks for frames as fast as they come, with the keys held down.
+const screen = $('game').getContext('2d'), image = screen.createImageData(320, 200);
+function paint(out, pixels, from, size) {
+  const colours = from + size;
+  for (let i = 0; i < size; i++) {
+    const c = colours + pixels[from + i] * 3, o = i * 4;
+    out[o] = pixels[c]; out[o + 1] = pixels[c + 1]; out[o + 2] = pixels[c + 2]; out[o + 3] = 255;
+  }
+}
+let flying = 0, sent = 0;
+async function poll() {
+  const running = mode === 'playing' || mode === 'dead';
+  const mine = era;
+  flying++;
+  try {
+    const bytes = new Uint8Array(await (await send('play', { keys: mode === 'playing' ? held : 0, running, after: shown })).arrayBuffer());
+    const n = new DataView(bytes.buffer).getUint32(0, true);
+    const s = JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + n)));
+    if (s.shown < shown || mine !== era) return;
+    if (bytes.length > 4 + n && s.shown > shown) { paint(image.data, bytes, 4 + n, 64000); screen.putImageData(image, 0, 0); }
+    shown = s.shown;
+    follow(s);
+  } catch (e) { say(e.message, true); await new Promise(r => setTimeout(r, 500)); }
+  finally { flying--; }
+}
+function follow(s) {
+  last = s;
+  if (s.error && s.phase !== 'forking') say(s.error, true);
+  if (mode === 'loading' && s.phase === 'playing') { say(''); ready('Try to survive', 'Doom with the free Freedoom levels, on a real Linux machine. When you die, we go back and try 200 other futures.', 'Play'); }
+  else if (mode === 'playing' && s.phase === 'playing' && s.dead) died();
+}
+function tick() {
+  const busy = mode === 'playing' || mode === 'dead';
+  const now = performance.now();
+  if (flying < (busy ? 3 : 1) && now - sent > (busy ? 14 : 200)) { sent = now; poll(); }
+  requestAnimationFrame(tick);
+}
+
+function died() {
+  enter('dead');
+  say('');
+  overlay('You died', 'In this universe.', 'Try 200 other futures', () => fork(+$('back').value), 'death', true);
+}
+
+// Asks the game for something, and waits until it is done.
+let era = 0;
+async function ask(what, body) {
+  await send(what, body);
+  era++; // answers to earlier polls may be from before the wish
+  last = null;
+  while (!last || last.phase !== 'playing') await new Promise(r => setTimeout(r, 40));
+  if (last.error) throw new Error(last.error);
+}
+
+async function fork(back) {
+  const before = last;
+  enter('forking');
+  overlay('Forking', 'Freezing the Linux machine and starting ' + FUTURES + ' copies.', null);
+  try {
+    await ask('fork', { back, count: FUTURES });
+    const reel = await (await send('reel', { id: last.reel })).json();
+    show(reel);
+  } catch (e) { say(e.message, true); if (before && before.dead) died(); else ready('Paused', '', 'Carry on'); }
+}
+
+// The wall: films of the futures, played at the speed of the game.
+let reel = null, cells = [], steps = [], step = -1, began = 0, end = 0, columns = 20, best = null;
+const wall = $('wall').getContext('2d'), CW = 80, CH = 60, GAP = 4;
+const scrap = new OffscreenCanvas(80, 50), scrap2d = scrap.getContext('2d'), tile = scrap2d.createImageData(80, 50);
+
+function show(r) {
+  reel = r; step = -1; best = null;
+  steps = [];
+  cells = r.films.map(f => ({ ...f, last: Math.ceil(f.frames / r.step), over: false }));
+  end = Math.max(...cells.map(c => c.last));
+  const box = document.querySelector('main').getBoundingClientRect();
+  let size = 0;
+  for (let c = 1; c <= cells.length; c++) {
+    const fit = Math.min(box.width / (c * (CW + GAP)), box.height / (Math.ceil(cells.length / c) * (CH + GAP)));
+    if (fit > size) { size = fit; columns = c; }
+  }
+  $('wall').width = columns * (CW + GAP); $('wall').height = Math.ceil(cells.length / columns) * (CH + GAP);
+  $('wall').style.width = Math.floor($('wall').width * size) + 'px';
+  enter('wall');
+  $('over').hidden = true;
+  say(FUTURES + ' Linux machines, each with different key presses. The ten seconds took ' + (r.ms / 1000).toFixed(1) + ' s to compute.');
+  began = 0;
+  load(r);
+  requestAnimationFrame(play);
+}
+async function load(r) {
+  let next = 0;
+  const worker = async () => {
+    while (reel === r && next <= end) {
+      const mine = next++;
+      while (reel === r && mine > step + 12) await new Promise(f => setTimeout(f, 30));
+      if (reel !== r) return;
+      for (let tries = 0; ; tries++) {
+        try { steps[mine] = new Uint8Array(await (await send('tiles', { id: r.id, step: mine })).arrayBuffer()); break; }
+        catch (e) { if (tries === 4) { say(e.message, true); return; } }
+      }
+    }
+  };
+  for (let i = 0; i < 4; i++) worker();
+}
+const place = i => [i % columns * (CW + GAP) + GAP / 2, Math.floor(i / columns) * (CH + GAP) + GAP / 2];
+function draw(bytes, s) {
+  const view = new DataView(bytes.buffer);
+  for (let at = 0; at < bytes.length; at += 4 + TILE) {
+    const i = view.getUint32(at, true), c = cells[i], [x, y] = place(i);
+    paint(tile.data, bytes, at + 4, 4000);
+    scrap2d.putImageData(tile, 0, 0);
+    wall.drawImage(scrap, x, y, CW, CH);
+    if (s >= c.last && !c.lived) { c.over = true; wall.fillStyle = '#3a0503c4'; wall.fillRect(x, y, CW, CH); }
+  }
+}
+function play(now) {
+  if (mode !== 'wall') return;
+  const r = reel;
+  if (!began) { if (!steps[Math.min(4, end)]) return requestAnimationFrame(play); began = now; }
+  const due = Math.min(end, Math.floor((now - began) / 1000 * RATE / r.step));
+  while (step < due) {
+    if (!steps[step + 1]) { began = now - (step + 1) * r.step / RATE * 1000; break; }
+    step++;
+    draw(steps[step], step); steps[step] = null;
+  }
+  tally();
+  if (step >= end) return finish();
+  requestAnimationFrame(play);
+}
+function tally() {
+  const dead = cells.filter(c => c.over).length;
+  $('alive').textContent = cells.length - dead; $('dead').textContent = dead;
+  $('clock').textContent = (Math.max(0, step) * reel.step / RATE).toFixed(1);
+}
+function frame(i, colour) {
+  const [x, y] = place(i);
+  wall.strokeStyle = colour; wall.lineWidth = 3; wall.strokeRect(x, y, CW, CH);
+}
+function finish() {
+  enter('chosen');
+  tally();
+  const living = cells.filter(c => c.lived);
+  if (!living.length) {
+    const longer = [35, 70, 105, 175, 350].find(b => b > reel.back) || 350;
+    $('back').value = longer;
+    say('Sometimes it is already too late.');
+    overlay('Nobody made it', 'From there, all ' + cells.length + ' futures died. Go back further and try again.', 'Try again', () => fork(+$('back').value), 'death', true);
+    return;
+  }
+  cells.forEach((c, i) => { if (c.lived) frame(i, '#58e08a'); });
+  best = reel.winner;
+  frame(cells.findIndex(c => c.future === best), '#ffffff');
+  say('Green futures survived. Click one to live in it.');
+  setTimeout(() => {
+    if (mode !== 'chosen' || !best && best !== 0) return;
+    const b = cells.find(c => c.future === best);
+    overlay(plural(living.length, 'future survived', 'futures survived'), 'The best one ends with ' + b.health + ' health. Take that one, or click any green future.', 'Live in the best one', () => take(best), 'life');
+    $('over').style.background = '#08090b80';
+  }, 1500);
+}
+$('wall').onclick = e => {
+  if (mode !== 'chosen') return;
+  const box = $('wall').getBoundingClientRect();
+  const x = Math.floor((e.clientX - box.left) / box.width * columns), y = Math.floor((e.clientY - box.top) / box.height * Math.ceil(cells.length / columns));
+  const c = cells[y * columns + x];
+  if (c && c.lived) take(c.future);
+};
+async function take(future) {
+  enter('forking');
+  overlay('Rewinding', 'Playing the recorded keys again, up to the end of future ' + (future + 1) + '.', null);
+  try { await ask('take', { future }); ready('You lived', last.health + ' health left. It is your turn again.', 'Take over'); }
+  catch (e) { say(e.message, true); mode = 'chosen'; finish(); }
+}
+
+$('go').onclick = () => { if (action) { const run = action; action = null; run(); } };
+$('skip').onclick = () => { began = -1e9; };
+$('freeze').onclick = () => fork(0);
+$('restart').onclick = async () => {
+  count++; reel = null;
+  enter('forking'); overlay('Starting', '', null);
+  try { await ask('restart', {}); ready('New game', '', 'Play'); } catch (e) { say(e.message, true); ready('Paused', '', 'Carry on'); }
+};
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.code === 'Enter' && action && e.target.tagName !== 'BUTTON' && e.target.tagName !== 'SELECT') { e.preventDefault(); $('go').click(); return; }
+  if (mode === 'playing' && KEYS[e.code]) { held |= KEYS[e.code]; e.preventDefault(); }
+});
+addEventListener('keyup', e => { if (KEYS[e.code]) held &= ~KEYS[e.code]; });
+addEventListener('blur', () => { held = 0; if (mode === 'playing') ready('Paused', '', 'Carry on'); });
+overlay('Loading', '', null);
+$('freeze').disabled = true;
+tick();
+</script>
+</html>
+"##
