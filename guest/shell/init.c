@@ -4,6 +4,7 @@
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,7 +23,6 @@
 #define TEXT (TEXT_PAGES * PAGE)
 #define PORT_DESK 0x510
 #define PORT_DONE 0x514
-#define OUTPUT "/tmp/.output"
 
 /* Shared with the host. `linux/src/shell.blood` reads the same layout. */
 struct desk {
@@ -58,29 +58,39 @@ static int64_t now_ms(void) {
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+static int output[2];
+static char last[TEXT]; /* a ring with the end of the output */
+static uint64_t whole;
+
+/* Takes what fits in one read, so that a program that never stops printing cannot keep this busy. */
+static void drain(void) {
+    static char got[TEXT];
+    ssize_t n = read(output[0], got, TEXT);
+    if (n <= 0) return;
+    size_t at = whole % TEXT, first = (size_t)n < TEXT - at ? (size_t)n : TEXT - at;
+    memcpy(last + at, got, first);
+    memcpy(last, got + first, (size_t)n - first);
+    whole += (uint64_t)n;
+}
+
+static void child_ended(int signal) { (void)signal; }
+
 static void run(struct desk *desk, char *text) {
     static char command[TEXT + 1];
     size_t len = desk->len < TEXT ? desk->len : TEXT;
     memcpy(command, text, len);
     command[len] = 0;
     int64_t end = now_ms() + desk->ms;
-    /* A file, because a process left running in the background would hold a pipe open. */
-    unlink(OUTPUT);
-    int out = open(OUTPUT, O_RDWR | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0600);
-    sigset_t child, before;
-    sigemptyset(&child);
-    sigaddset(&child, SIGCHLD);
-    sigprocmask(SIG_BLOCK, &child, &before);
-    pid_t pid = out < 0 ? -1 : fork();
+    whole = 0;
+    pid_t pid = fork();
     if (pid == 0) {
         setsid();
         iopl(0); /* only this program talks to the host */
-        sigprocmask(SIG_SETMASK, &before, NULL);
-        int in = open("/dev/null", O_RDONLY);
-        dup2(in, 0);
-        dup2(out, 1);
-        dup2(out, 2);
-        if (in > 2) close(in);
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        dup2(output[1], 1);
+        dup2(output[1], 2);
         execl("/bin/sh", "sh", "-c", command, (char *)NULL);
         _exit(127);
     }
@@ -101,19 +111,19 @@ static void run(struct desk *desk, char *text) {
         }
         if (left < 1 || left > 1000) left = left < 1 ? 1 : 1000;
         struct timespec t = {.tv_sec = left / 1000, .tv_nsec = left % 1000 * 1000000};
-        sigtimedwait(&child, NULL, &t);
+        struct pollfd ready = {.fd = output[0], .events = POLLIN};
+        sigset_t none;
+        sigemptyset(&none);
+        if (ppoll(&ready, 1, &t, &none) > 0) drain();
     }
+    drain(); /* the pipe holds no more than one read takes */
     desk->code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    struct stat info = {0};
-    ssize_t got = 0;
-    if (out >= 0) {
-        fstat(out, &info);
-        /* The end says most about what went wrong. */
-        got = pread(out, text, TEXT, info.st_size > TEXT ? info.st_size - TEXT : 0);
-        close(out);
-    }
-    desk->whole = (uint32_t)info.st_size;
-    desk->len = got > 0 ? (uint32_t)got : 0;
+    desk->whole = whole < UINT32_MAX ? (uint32_t)whole : UINT32_MAX;
+    /* The end says most about what went wrong. */
+    size_t kept = whole < TEXT ? (size_t)whole : TEXT, from = whole < TEXT ? 0 : whole % TEXT;
+    memcpy(text, last + from, kept - from);
+    memcpy(text + kept - from, last, from);
+    desk->len = (uint32_t)kept;
 }
 
 int main(void) {
@@ -132,6 +142,15 @@ int main(void) {
     setenv("PYTHONDONTWRITEBYTECODE", "1", 1);
     if (sethostname("mitosis", 7) != 0) return 1;
 
+    /* One pipe for all commands: programs left in the background can still print, as in a terminal. */
+    if (pipe2(output, O_CLOEXEC) != 0 || fcntl(output[0], F_SETFL, O_NONBLOCK) != 0) return 1;
+    sigset_t child;
+    sigemptyset(&child);
+    sigaddset(&child, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &child, NULL);
+    struct sigaction wake = {.sa_handler = child_ended}; /* ends the wait in `run` */
+    sigaction(SIGCHLD, &wake, NULL);
+
     struct desk *desk = shared(PAGE);
     char *text = shared(TEXT);
     for (int i = 0; i < TEXT_PAGES; i++) desk->pages[i] = physical_page(text + i * PAGE);
@@ -139,7 +158,9 @@ int main(void) {
     if (iopl(3) != 0) return 1;
     outl((uint32_t)physical_page(desk), PORT_DESK);
     for (;;) {
-        outl(desk->len, PORT_DONE); /* the host stops this machine here */
+        __asm__ volatile("" ::: "memory");
+        outl(desk->len, PORT_DONE); /* the host stops this machine here, and changes what `desk` holds */
+        __asm__ volatile("" ::: "memory");
         run(desk, text);
     }
 }

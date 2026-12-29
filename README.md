@@ -146,7 +146,7 @@ The same forks work for a machine that runs shell commands. It has BusyBox and P
 ./build/linux try --kernel build/shell/vmlinux --initrd build/shell/initrd --setup setup.sh --each commands.txt
 ```
 
-The script in `--setup` runs once. The machine is then frozen with its files, memory and any programs left running in the background, and each line of `--each` runs in its own copy. A command that fails, hangs or takes its machine down does not affect the others. Each may take 30 seconds, or `--seconds`. The last 64 kB of its output are kept. The exit code is 0 when a command worked, 1 when none did or the setup failed, and 2 on an error.
+The script in `--setup` runs once. The machine is then frozen with its files, memory and any programs left running in the background, and each line of `--each` runs in its own copy. A command that fails, hangs or takes its machine down does not affect the others. Each may take 30 seconds, or `--seconds`. The last 64 kB of its output are kept, including anything that programs in the background print meanwhile. The exit code is 0 when a command worked, 1 when none did or the setup failed, and 2 on an error.
 
 `scripts/check_shell.py build/linux` shows this with a server that counts in memory: each copy goes on from the same count.
 
