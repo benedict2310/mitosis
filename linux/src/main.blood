@@ -1,0 +1,76 @@
+namespace linux
+
+@derive(cli.Command)
+priv struct Args {
+    @cli.Command(help: "uncompressed x86-64 Linux kernel") kernel: str,
+    @cli.Command(help: "root file system with Doom, from scripts/build_doom.sh") initrd: str,
+    @cli.Command(default: "200", value_name: "N", help: "futures to fork") futures: u32,
+    @cli.Command(default: "70", value_name: "N", help: "frames before the death to fork from; 35 are one second") before: u32,
+    @cli.Command(default: "350", value_name: "N", help: "frames a future has to survive") frames: u32,
+}
+
+/// Careless players to try until one dies, and how long each gets.
+priv const LIVES: u32 = 200
+priv const LIFE: u32 = 40 * RATE
+
+priv fn since(t: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - t) / 1000000 }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+/// Lets careless players die, returns to shortly before one death, and looks for a way to live.
+priv fn run(a: Args) -> u8
+    needs { Kvm, std.sys.Host, std.tasks.Tasks } fails { MachineError, std.sys.IoError }
+{
+    open_kvm()?
+    let log: Vec<u8> = []
+    let t = std.sys.Clock.now()
+    let first = Doom.boot(std.sys.Fs.read(a.kernel)?[..], std.sys.Fs.read(a.initrd)?[..], mut log)?
+    let booted = since(t)
+    let start = try { first.freeze()? } catch { e => { first.stop(); fail e } }
+    first.stop()
+    defer { start.close() }
+    say("booted Linux and Doom in $booted ms")?
+
+    t = std.sys.Clock.now()
+    let lives = Futures { style: .Careless, count: LIVES, frames: LIFE }
+    let endings = lives.run(start)?
+    let deaths = 0u32
+    let death: Option<Ending> = .None
+    for e in endings { if !e.alive() { deaths += 1; if death is .None && e.frames > a.before { death = .Some(e) } } }
+    say("$deaths of $LIVES careless players died, in ${since(t)} ms")?
+    let d = death ?? { say("nobody died late enough to go back ${a.before} frames")?; return 1 }
+
+    let (game, _) = Futures { style: .Careless, count: 1, frames: d.frames - a.before }.play(start, d.future)?
+    let moment = try { game.freeze()? } catch { e => { game.stop(); fail e } }
+    game.stop()
+    defer { moment.close() }
+    say("player ${d.future} has ${moment.player.health} health, ${a.before} frames before death")?
+
+    t = std.sys.Clock.now()
+    let futures = Futures { style: .Fighter, count: a.futures, frames: a.frames }
+    let ends = futures.run(moment)?
+    let alive = 0u32
+    for e in ends { if e.alive() { alive += 1 } }
+    say("$alive of ${a.futures} futures lived, in ${since(t)} ms")?
+    let b = best(ends) ?? return 1
+    let same = match futures.try_one(moment, b.future) { .Ok(again) => again == b, .Err(e) => fail e }
+    say("future ${b.future} lived with ${b.player.health} health and ${b.player.kills - moment.player.kills} more kills; played again it ended ${if same { "the same" } else { "differently" }}")?
+    if same { 0 } else { 2 }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("linux: $message"); 2 }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { Kvm, std.tasks.PoolTasks } {
+        let args: Args = try { cli.try_parse_env_as<Args>("linux", "")? } catch { u => return cli.report(u) }
+        try { run(args)? } catch {
+            MachineError.NoKvm => complain("this computer has no usable /dev/kvm")
+            MachineError.TimedOut => complain("the machine hung")
+            MachineError.ShutDown => complain("the machine shut down")
+            MachineError.BadImage => complain("the kernel or initrd cannot run here")
+            MachineError.NoMemory => complain("out of memory or file handles")
+            MachineError.BadAddress | MachineError.Refused => complain("KVM refused a request")
+            std.sys.IoError { kind, path } => complain("$kind $path")
+        }
+    }
+}

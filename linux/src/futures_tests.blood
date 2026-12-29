@@ -1,0 +1,85 @@
+namespace linux
+
+priv fn ending(future: u32, dead: bool, kills: i32, health: i32) -> Ending {
+    let player = Player { frame: 1, playing: true, dead, health, armor: 0, bullets: 0, kills, monsters: 9, x: 0, y: 0, angle: 0 }
+    Ending { future, frames: 1, player, screen: 0 }
+}
+
+test "the best future is alive, then has more kills, then more health" {
+    let ends: Vec<Ending> = [ending(1, true, 9, 0), ending(2, false, 1, 90), ending(3, false, 2, 5), ending(4, false, 2, 8)]
+    assert best(ends).map({ move e => e.future }) == .Some(4)
+}
+
+test "nobody is best when everyone died" {
+    let ends: Vec<Ending> = [ending(1, true, 3, 0)]
+    assert best(ends) is .None
+}
+
+test "keys are held for ten frames and differ between futures" {
+    let kinds: Set<u32> = Set.new()
+    for n in 0..50u32 {
+        for f in 0..10u32 { assert Style.Fighter.keys(n, 20 + f) == Style.Fighter.keys(n, 20) }
+        let _ = kinds.insert(Style.Fighter.keys(n, 20))
+    }
+    assert kinds.len() > 20
+}
+
+test "a kernel that is not an ELF image is refused" {
+    provide { Kvm } {
+        if Kvm.open() != 0 { return }
+        let refused = try { let m = Machine.boot([1, 2, 3], [])?; m.stop(); false } catch { e => e == .BadImage }
+        assert refused
+    }
+}
+
+priv fn at_the_end(m: Machine) -> bool needs { Kvm } fails { MachineError } {
+    m.write(MEMORY - 2, [7, 8])?
+    let out: [u8; 2] = [0; 2]
+    m.read(MEMORY - 2, mut out)?
+    let refused = try { m.write(MEMORY - 1, [1, 2])?; false } catch { e => e == .BadAddress }
+    out == [7, 8] && refused
+}
+
+test "a machine's memory can be written and read, but not past its end" {
+    provide { Kvm } {
+        if Kvm.open() != 0 { return }
+        let m = Machine.empty()?
+        let held = try { at_the_end(m)? } catch { e => { m.stop(); fail e } }
+        m.stop()
+        assert held
+    }
+}
+
+/// An image of a kernel that writes to port 0x80 forever.
+priv fn chatterbox() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(124, 0)
+    std.bytes.store_u32_le_slice(mut b[..], 0, 0x464c457f)
+    b[4] = 2
+    std.bytes.store_u64_le_slice(mut b[..], 24, 0x100000)
+    std.bytes.store_u64_le_slice(mut b[..], 32, 64)
+    b[54] = 56
+    b[56] = 1
+    b[64] = 1
+    std.bytes.store_u64_le_slice(mut b[..], 72, 120)
+    std.bytes.store_u64_le_slice(mut b[..], 88, 0x100000)
+    std.bytes.store_u64_le_slice(mut b[..], 96, 4)
+    let code: [u8; 4] = [0xe6, 0x80, 0xeb, 0xfc] // out 0x80, al; jmp back
+    for i in 0..4u64 { b[120 + i] = code[i] }
+    b
+}
+
+test "a guest that keeps writing to ports still runs out of time" {
+    provide { Kvm, std.sys.Host } {
+        if Kvm.open() != 0 { return }
+        let m = Machine.boot(chatterbox()[..], [])?
+        let begin = std.sys.Clock.now()
+        m.limit(200)
+        let writes = 0u64
+        let late = try { while m.run()?.port == 0x80 { writes += 1 }; false } catch { e => e == .TimedOut }
+        let held = true
+        for _ in 0..1000u32 { held = held && try { let _ = m.run()?; false } catch { e => e == .TimedOut } }
+        m.stop()
+        let took = (std.sys.Clock.now() - begin) / 1000000
+        assert writes > 1 && late && held && took >= 200 && took < 2000
+    }
+}

@@ -1,0 +1,79 @@
+namespace linux
+
+// Where the parts Linux needs before it sets up its own are placed, all below 640 KiB.
+priv const SEGMENTS: u64 = 0x500
+priv const INFO: u64 = 0x7000
+priv const STACK: u64 = 0x8ff0
+priv const TABLES: u64 = 0x9000
+priv const COMMAND: u64 = 0x20000
+
+/// No PCI, ACPI or keyboard to probe, and no lasting sleep: this machine has none of them.
+priv const COMMAND_LINE: str = "earlyprintk=serial,0x3f8,115200 console=ttyS0 quiet reboot=t panic=-1 pci=off noapic nokaslr nomodule 8250.nr_uarts=0 random.trust_cpu=on mitigations=off"
+
+fn Machine.put_u32(m: Machine, at: u64, v: u32) needs { Kvm } fails { MachineError } {
+    let b: [u8; 4] = [0; 4]
+    std.bytes.store_u32_le_slice(mut b, 0, v)
+    m.write(at, b)?
+}
+
+priv fn Machine.put_u64(m: Machine, at: u64, v: u64) needs { Kvm } fails { MachineError } {
+    let b: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut b, 0, v)
+    m.write(at, b)?
+}
+
+/// Copies an ELF image's loadable parts to their physical addresses. Returns the entry point.
+priv fn Machine.load_elf(m: Machine, image: [u8]) -> u64 needs { Kvm } fails { MachineError } {
+    if image.len() < 64 || std.bytes.load_u32_le(image, 0) != 0x464c457f || image[4] != 2 { fail .BadImage }
+    let headers = std.bytes.load_u64_le(image, 32)
+    let count = std.bytes.load_u16_le(image, 56).to_u64()
+    if std.bytes.load_u16_le(image, 54) != 56 || headers > image.len() || count * 56 > image.len() - headers { fail .BadImage }
+    for i in 0..count {
+        let h = headers + i * 56
+        if std.bytes.load_u32_le(image, h) != 1 { continue }
+        let from = std.bytes.load_u64_le(image, h + 8)
+        let len = std.bytes.load_u64_le(image, h + 32)
+        if from > image.len() || len > image.len() - from { fail .BadImage }
+        m.write(std.bytes.load_u64_le(image, h + 24), image[from..from + len])?
+    }
+    std.bytes.load_u64_le(image, 24)
+}
+
+/// Starts a Linux kernel with `initrd` as its root file system, by the 64-bit boot protocol.
+pub fn Machine.boot(kernel: [u8], initrd: [u8]) -> Machine needs { Kvm } fails { MachineError } {
+    let m = Machine.empty()?
+    try { m.set_up(kernel, initrd)? } catch { e => { m.stop(); fail e } }
+    m
+}
+
+priv fn Machine.set_up(m: Machine, kernel: [u8], initrd: [u8]) needs { Kvm } fails { MachineError } {
+    let entry = m.load_elf(kernel)?
+    if initrd.len() > MEMORY / 2 { fail .BadImage }
+    let root = (MEMORY - initrd.len()) / PAGE * PAGE
+    m.write(root, initrd)?
+
+    m.put_u32(INFO + 0x1e8, 2)?                       // entries in the memory map
+    m.put_u32(INFO + 0x1fe, 0xaa55)?
+    m.put_u32(INFO + 0x202, 0x53726448)?              // "HdrS"
+    m.put_u32(INFO + 0x210, 0xff)?                    // an unnamed boot loader
+    m.put_u32(INFO + 0x218, root.to_u32())?
+    m.put_u32(INFO + 0x21c, initrd.len().to_u32())?
+    m.put_u32(INFO + 0x228, COMMAND.to_u32())?
+    m.put_u32(INFO + 0x230, 0x1000000)?               // kernel alignment
+    m.put_u32(INFO + 0x238, COMMAND_LINE.len().to_u32())?
+    m.write(COMMAND, COMMAND_LINE)?
+    m.put_u64(INFO + 0x2d0, 0)?
+    m.put_u64(INFO + 0x2d8, 0x9fc00)?
+    m.put_u32(INFO + 0x2e0, 1)?
+    m.put_u64(INFO + 0x2e4, 0x100000)?
+    m.put_u64(INFO + 0x2ec, MEMORY - 0x100000)?
+    m.put_u32(INFO + 0x2f4, 1)?
+
+    // The first GiB mapped to itself in 2 MiB pages, and flat code and data segments.
+    m.put_u64(TABLES, TABLES + 0x1003)?
+    m.put_u64(TABLES + 0x1000, TABLES + 0x2003)?
+    for i in 0..512u64 { m.put_u64(TABLES + 0x2000 + i * 8, (i << 21) | 0x83)? }
+    m.put_u64(SEGMENTS + 16, 0x00af9b000000ffff)?
+    m.put_u64(SEGMENTS + 24, 0x00cf93000000ffff)?
+    if Kvm.start(m.vm, entry, INFO, STACK, TABLES, SEGMENTS) == 0 { fail .Refused }
+}

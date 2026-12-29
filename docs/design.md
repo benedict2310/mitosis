@@ -209,7 +209,7 @@ Blood is early pre-alpha and its TLS is unaudited. v1 is for trusted apps on a p
 
 ## Not in v1
 
-Kubernetes API compatibility, containers, Linux programs, persistent volumes, control plane failover, and networking inside the guest.
+Kubernetes API compatibility, containers, persistent volumes, control plane failover, and networking inside the guest.
 
 ## Build order
 
@@ -220,8 +220,9 @@ Kubernetes API compatibility, containers, Linux programs, persistent volumes, co
 | 3. Swarms | Leases, recovery, scheduling, CLI | One command forks across four nodes and finds the planted bug |
 | 4. The wall | Tiles, console, rewind slider | The whole demo runs from the browser |
 | 5. Services | HTTP requests, replicas, draining and node loss | A node can be drained while its services keep answering |
+| 6. Doom multiverse | Linux machines on KVM, a playable Doom, a wall of its futures | A player about to die is handed a future in which they live |
 
-Step 4 is finished: `scripts/check_wall.sh` runs the demo through the wall. Step 3 is finished: one command forks a running machine across four nodes, finds the planted bug and replays it on each. Step 2 is finished: a machine moved mid-command between two real computers, and the model check passes. Step 1 is finished on a virtual machine. It keeps guest memory in C, because Blood has no copy-on-write mapping.
+Step 6 has begun: `linux/` forks a Linux machine that runs Doom and finds futures in which the player lives. Step 5 is on hold. Step 4 is finished: `scripts/check_wall.sh` runs the demo through the wall. Step 3 is finished: one command forks a running machine across four nodes, finds the planted bug and replays it on each. Step 2 is finished: a machine moved mid-command between two real computers, and the model check passes. Step 1 is finished on a virtual machine. It keeps guest memory in C, because Blood has no copy-on-write mapping.
 
 ## Main risks
 

@@ -89,6 +89,30 @@ The bug is planted, and these timings are known to hit it. Other values of **Fir
 
 To use your own nodes, run `mitosis wall --node ADDR --token-file FILE` with the images that `scripts/demo.sh` uses. The wall only accepts connections from its own computer, and only from the address it prints, which holds a secret.
 
+## Fork Linux
+
+`linux/` does the same with real Linux machines, on x86-64 Linux computers with `/dev/kvm`. The machine runs Doom with the free [Freedoom](https://freedoom.github.io) levels. You also need gcc, cpio, git, curl and unzip.
+
+```sh
+./scripts/build_doom.sh
+blood build linux.main --release -o build/linux
+./build/linux --kernel build/doom/vmlinux --initrd build/doom/initrd
+```
+
+This lets 200 careless players loose, goes back to two seconds before one of them dies, and forks 200 Linux machines from there. Each presses different keys for ten seconds:
+
+```text
+player 23 has 15 health, 70 frames before death
+2 of 200 futures lived, in 1926 ms
+future 94 lived with 7 health and 1 more kills; played again it ended the same
+```
+
+"The same" means the same screen and player. Memory can differ, because the Linux kernel reads the real clock. Going back works by playing the recorded keys again.
+
+From two seconds before each of 12 deaths, 1 to 73 of 200 futures lived. From one second before, only 6 of the 12 had any that did.
+
+These machines can't yet move between nodes or appear on the wall. The exit code is 0 when a future lives and repeats, 1 when none lives, and 2 on an error.
+
 ## Lose a node
 
 Each node sends a copy of its changed machines to the directory every 5 seconds. If a node goes silent for 20 seconds, the other nodes restart its machines from those copies. Work since the last copy is lost.
@@ -112,6 +136,9 @@ The model check explores millions of states, so it needs the release build and t
 | `engine/src` | The engine, nodes, directory, command line and wall |
 | `engine/src/ownership.blood` | The rules for who may run a machine, and their model check beside it |
 | `engine/c/guest.c` | Copy-on-write guest memory, which needs `mmap` |
+| `linux/src` | Linux machines, Doom's controls, and futures of a game |
+| `linux/c/kvm.c` | The KVM calls they need |
+| `scripts/build_doom.sh`, `guest/doom` | The Linux kernel and Doom that run in those machines |
 | `vendor/bloodos` | Pinned BloodOS interpreter |
 | `guest` | Kernel and demo app images, with the app sources |
 
