@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <asm/kvm_para.h>
 #include <linux/kvm.h>
 #include <signal.h>
 #include <stddef.h>
@@ -76,6 +77,21 @@ static void on_deadline(int sig) {
     if (run) run->immediate_exit = 1;
 }
 
+/*
+ * Tells the guest that it runs on KVM, so that it takes the time from KVM and ticks from its own
+ * processor. Without this it waits for the old timer chip, whose ticks sometimes never arrive.
+ */
+static void offer_clocks(int deadline_timer) {
+    for (uint32_t i = 0; i < cpuid.head.nent; i++) {
+        struct kvm_cpuid_entry2 *e = &cpuid.entries[i];
+        if (e->function == 1) e->ecx |= 1u << 31 | (deadline_timer ? 1u << 24 : 0);
+        /* Other KVM features keep state that a checkpoint does not save. */
+        if (e->function == KVM_CPUID_FEATURES)
+            e->eax &= 1u << KVM_FEATURE_CLOCKSOURCE | 1u << KVM_FEATURE_CLOCKSOURCE2 |
+                      1u << KVM_FEATURE_CLOCKSOURCE_STABLE_BIT;
+    }
+}
+
 /* Opens KVM once, before any other call. Returns 0, or an errno. */
 int32_t linux_open(void) {
     if (kvm >= 0) return 0;
@@ -88,6 +104,7 @@ int32_t linux_open(void) {
         close(fd);
         return ENOTSUP;
     }
+    offer_clocks(ioctl(fd, KVM_CHECK_EXTENSION, KVM_CAP_TSC_DEADLINE_TIMER) > 0);
     struct sigaction act = {.sa_handler = on_deadline};
     if (sigaction(SIGRTMIN + 3, &act, NULL) != 0) {
         close(fd);
