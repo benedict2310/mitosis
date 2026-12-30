@@ -68,7 +68,7 @@ def main():
         if not re.fullmatch(expected, end):
             bad = True
             print(f"{command!r}: expected {expected!r}, got {end[-300:]!r}")
-    if not re.search(r"^8 of 12 commands worked", done.stdout, flags=re.M):
+    if not re.search(r"^9 of 13 commands worked", done.stdout, flags=re.M):
         bad = True
     if "0 exit 0: hi" not in run(linux, "umount /proc", ["echo hi"]).stdout:
         bad = True
