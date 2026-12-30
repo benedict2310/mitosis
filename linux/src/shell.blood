@@ -13,7 +13,9 @@ pub struct Outcome { pub code: i32, pub late: bool, pub output: Vec<u8>, pub who
 pub fn Outcome.ok(o: Outcome) -> bool { o.code == 0 && !o.late }
 
 /// A Linux machine that waits for a shell command. `guest/shell/init.c` is the other side of `desk`.
-pub linear struct Shell { priv m: Machine, priv desk: u64 }
+/// `state` is from when it began to wait. Without it Linux would see the wait as time that its own
+/// program had used, and let only the programs in the background run for as long.
+pub linear struct Shell { priv m: Machine, priv desk: u64, priv state: Vec<u8> }
 
 /// A shell machine frozen between two commands. Programs left running in the background go on in each fork.
 pub linear struct FrozenShell { priv c: Checkpoint, priv desk: u64 }
@@ -22,6 +24,7 @@ pub linear struct FrozenShell { priv c: Checkpoint, priv desk: u64 }
 pub fn Shell.boot(kernel: [u8], initrd: [u8], mut log: Vec<u8>) -> Shell needs { Kvm } fails { MachineError } {
     let m = Machine.boot(kernel, initrd)?
     let desk = 0u64
+    let state: Vec<u8> = []
     try {
         m.limit(GRACE_MS)
         while true {
@@ -33,8 +36,9 @@ pub fn Shell.boot(kernel: [u8], initrd: [u8], mut log: Vec<u8>) -> Shell needs {
         let b: [u8; 4] = [0; 4]
         m.read(desk, mut b)?
         if std.bytes.load_u32_le(b, 0) != SHELL_MAGIC { fail .BadImage }
+        state = m.state()?
     } catch { e => { m.stop(); fail e } }
-    Shell { m, desk }
+    Shell { m, desk, state }
 }
 
 /// The numbers of the guest pages that hold its text.
@@ -59,8 +63,10 @@ pub fn Shell.run(mut s: Shell, command: str, ms: u32) -> Outcome needs { Kvm } f
     }
     s.m.put_u32(s.desk + 4, bytes.len().to_u32())?
     s.m.put_u32(s.desk + 8, ms)?
+    s.m.set_state(s.state[..])?
     s.m.limit(ms + GRACE_MS)
     while s.m.run()?.port != FRAME_PORT {}
+    s.state = s.m.state()?
 
     let b: [u8; 32] = [0; 32]
     s.m.read(s.desk, mut b)?
@@ -77,13 +83,14 @@ pub fn Shell.run(mut s: Shell, command: str, ms: u32) -> Outcome needs { Kvm } f
 }
 
 pub fn Shell.freeze(mut s: Shell) -> FrozenShell needs { Kvm } fails { MachineError } {
+    s.m.set_state(s.state[..])?
     FrozenShell { c: s.m.freeze()?, desk: s.desk }
 }
 
-pub fn Shell.stop(move s: Shell) needs { Kvm } { match s { Shell { m, desk: _ } => m.stop() } }
+pub fn Shell.stop(move s: Shell) needs { Kvm } { match s { Shell { m, desk: _, state: _ } => m.stop() } }
 
 pub fn FrozenShell.fork(f: FrozenShell) -> Shell needs { Kvm } fails { MachineError } {
-    Shell { m: f.c.fork()?, desk: f.desk }
+    Shell { m: f.c.fork()?, desk: f.desk, state: f.c.state() }
 }
 
 pub fn FrozenShell.close(move f: FrozenShell) needs { Kvm } { match f { FrozenShell { c, desk: _ } => c.close() } }

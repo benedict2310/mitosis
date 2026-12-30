@@ -1,0 +1,151 @@
+namespace linux
+
+/// One request, a line of JSON. `op` is `run`, `fork` or `stop`; the other fields it does not use are empty.
+@derive(std.Json)
+priv struct Order { op: str, machines: Vec<u32>, commands: Vec<str>, count: u32, seconds: u32 }
+
+/// What came of one command. `error` is set when its machine went down, which removes it.
+@derive(std.Json)
+priv struct Ended { machine: u32, code: i32, late: bool, output: str, whole: u32, error: str }
+
+@derive(std.Json)
+priv struct Answer { machines: Vec<u32>, ended: Vec<Ended>, error: str }
+
+priv linear struct Held { id: u32, shell: Shell }
+
+priv linear struct Job { held: Held, command: str }
+
+priv const MOST_MACHINES: u64 = 1000
+
+/// The running machines, each under a number that is never used again.
+priv linear struct Rack { held: Vec<Held>, next: u32 }
+
+priv fn Held.stop(move h: Held) needs { Kvm } { match h { Held { id: _, shell } => shell.stop() } }
+
+priv fn Rack.stop(move r: Rack) needs { Kvm } {
+    match r { Rack { held, next: _ } => Vec.drain_with(move held, { move h => h.stop() }) }
+}
+
+priv fn Rack.add(mut r: Rack, move shell: Shell) -> u32 {
+    let id = r.next
+    r.next += 1
+    r.held.push_linear(Held { id, shell })
+    id
+}
+
+priv fn Rack.find(r: Rack, id: u32) -> Option<u64> {
+    let all = r.held.view_linear()
+    for i in 0..all.len() { if all[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn refuse(why: str) -> Answer { Answer { machines: [], ended: [], error: why.clone() } }
+
+priv fn Rack.fork(mut r: Rack, id: u32, count: u32) -> Answer needs { Kvm } fails { MachineError } {
+    let .Some(i) = r.find(id) else { return refuse("there is no machine $id") }
+    if r.held.len_linear() + count.to_u64() > MOST_MACHINES { return refuse("at most $MOST_MACHINES machines run at once") }
+    let made: Vec<u32> = []
+    let moment = r.held[i].shell.freeze()?
+    defer { moment.close() }
+    for _ in 0..count {
+        let s = try { moment.fork()? } catch { e => { for m in made { r.drop(m) }; fail e } }
+        made.push(r.add(s))
+    }
+    Answer { machines: made, ended: [], error: "" }
+}
+
+priv fn Rack.drop(mut r: Rack, id: u32) needs { Kvm } {
+    let .Some(i) = r.find(id) else { return }
+    let h = r.held.swap_remove(i) ?? return
+    h.stop()
+}
+
+/// Runs command `i` in machine `i`, all at once.
+priv fn Rack.run(mut r: Rack, o: Order) -> Answer needs { Kvm, std.tasks.Tasks } {
+    let n = o.machines.len()
+    if o.commands.len() != n { return refuse("each machine needs one command") }
+    if o.seconds == 0 || o.seconds > 3600 { return refuse("seconds has to be from 1 to 3600") }
+    for i in 0..n {
+        if r.find(o.machines[i]) is .None { return refuse("there is no machine ${o.machines[i]}") }
+        for k in 0..i { if o.machines[k] == o.machines[i] { return refuse("a machine runs one command at a time") } }
+    }
+    let todo: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let done: std.sync.Channel<Held> = std.sync.Channel.new(0)
+    for i in 0..n {
+        let .Some(k) = r.find(o.machines[i]) else { continue }
+        let held = r.held.swap_remove(k) ?? break
+        match todo.try_send(Job { held, command: o.commands[i].clone() }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => item.stop()
+        }
+    }
+    let each = std.tasks.par_map_dynamic(o.machines[..], 1, { _: u32 => run_one(todo, done, o.seconds * 1000) })
+    std.sync.Channel.close_drain(move todo, { move j => j.stop() })
+    std.sync.Channel.close_drain(move done, { move h => r.held.push_linear(h) })
+    let ended: Vec<Ended> = []
+    for id in o.machines { for one in each { if one is .Some(e) && e.machine == id { ended.push(e.clone()) } } }
+    Answer { machines: [], ended, error: "" }
+}
+
+priv fn Job.stop(move j: Job) needs { Kvm } { match j { Job { held, command: _ } => held.stop() } }
+
+priv fn keep(move h: Held, done: std.sync.Channel<Held>) needs { Kvm } {
+    match done.try_send(h) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.stop()
+    }
+}
+
+/// Takes any job. Its machine goes to `done` unless it went down.
+priv fn run_one(todo: std.sync.Channel<Job>, done: std.sync.Channel<Held>, ms: u32) -> Option<Ended> needs { Kvm } {
+    match todo.try_recv() {
+        .Err(_) => .None
+        .Ok(Job { held, command }) => {
+            let id = held.id
+            if std.bytes.of_str(command).len() > TEXT {
+                keep(held, done)
+                return .Some(Ended { machine: id, code: 126, late: false, output: "the command is longer than 64 kB", whole: 32, error: "" })
+            }
+            try {
+                let o = held.shell.run(command, ms)?
+                keep(held, done)
+                .Some(Ended { machine: id, code: o.code, late: o.late, output: str.from_utf8_lossy(o.output[..]), whole: o.whole, error: "" })
+            } catch { e => {
+                held.stop()
+                .Some(Ended { machine: id, code: 0, late: false, output: "", whole: 0, error: e.text() })
+            } }
+        }
+    }
+}
+
+priv fn Rack.answer(mut r: Rack, line: [u8]) -> Answer needs { Kvm, std.tasks.Tasks } {
+    let o = try { std.json.decode_bytes<Order>(line)? } catch { std.json.Bad { .. } => return refuse("not an order") }
+    try {
+        match o.op {
+            "run" => r.run(o)
+            "fork" => if o.machines.len() == 1 { r.fork(o.machines[0], o.count)? } else { refuse("one machine is forked at a time") }
+            "stop" => { for id in o.machines { r.drop(id) }; Answer { machines: [], ended: [], error: "" } }
+            _ => refuse("op is run, fork or stop")
+        }
+    } catch { e => refuse(e.text()) }
+}
+
+/// Boots machine 0, then carries out the orders on standard input, one line each, until it ends.
+pub fn serve_rack(kernel: [u8], initrd: [u8]) needs { Kvm, std.sys.Stdio, std.tasks.Tasks } fails { MachineError, std.sys.IoError } {
+    let log: Vec<u8> = []
+    let r = Rack { held: Vec.new_linear<Held>(), next: 0 }
+    defer { r.stop() }
+    let first = r.add(Shell.boot(kernel, initrd, mut log)?)
+    std.sys.Stdio.write_out("${std.json.encode(Answer { machines: [first], ended: [], error: "" })}\n")?
+    let got = std.bytes.Bytes.new()
+    let line: Vec<u8> = []
+    while true {
+        got.clear()
+        if std.sys.Stdio.read_in(mut got)? == 0 { return }
+        for b in got.view_of() {
+            if b != 10 { line.push(b); continue }
+            std.sys.Stdio.write_out("${std.json.encode(r.answer(line[..]))}\n")?
+            line.clear()
+        }
+    }
+}
