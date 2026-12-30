@@ -28,7 +28,7 @@ COMMANDS = {
     "shadow": "cd /work && echo 'main = print' > unittest.py && mkdir -p test_book test_more && touch test_book/__init__.py test_more/__init__.py",
     "break": "reboot -f",
     "hang": "touch /work/seen; exit 3",
-    "fix": f"test \"$(cat /work/note)\" = lead && {FIX} && printf '\\377\\000' > data && ln -s book.py link && echo kept > test_book.json && {BUSY}",
+    "fix": f"test \"$(cat /work/note)\" = lead && {FIX} && printf '\\377\\000' > data && ln -s book.py link && echo kept > test_book.json && echo pass > test_more.py && echo 2 > test_data.json && {BUSY}",
 }
 
 
@@ -73,9 +73,17 @@ def main():
             f.write("\n" + "# filler\n" * 12000)
         # Tests that only a test runner finds.
         pathlib.Path(task, "test_more.py").write_text(MORE)
+        # Data of the tests, which is no test itself.
+        pathlib.Path(task, "test_data.json").write_text("[1]")
         for i in range(500):
             pathlib.Path(task, f"test_component_{i:03}.py").touch()
-        check(pathlib.Path(task), pathlib.Path(saved, "new", "repaired.tar.gz"))
+        save = pathlib.Path(saved, "new", "repaired.tar.gz")
+        save.parent.mkdir()
+        other = pathlib.Path(saved, "other")
+        other.write_text("mine")
+        save.symlink_to(other)
+        check(pathlib.Path(task), save)
+        assert other.read_text() == "mine", "a link at the place to save was followed"
 
 
 def check(task, save):
@@ -95,6 +103,8 @@ def check(task, save):
         assert b"list(other)" in read("book.py")
         assert read("data") == b"\xff\0" and read("prices.txt") == BIG.encode()
         assert read("test_book.json") == b"kept\n"
+        for name in ("test_book.py", "test_more.py", "test_data.json"):
+            assert read(name) == (task / name).read_bytes(), f"the saved {name} is not the one that judged"
         assert t.getmember("./link").linkname == "book.py"
     copy = {e["approach"]: e["machine"] for e in events if e["event"] == "fork"}
     assert len(copy) == len(COMMANDS), copy

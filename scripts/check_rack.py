@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import time
 
 
 class Rack:
@@ -15,8 +16,8 @@ class Rack:
     def line(self):
         return json.loads(self.p.stdout.readline())
 
-    def order(self, op, machines, commands=(), count=0):
-        order = {"op": op, "machines": machines, "commands": list(commands), "count": count, "seconds": 20}
+    def order(self, op, machines, commands=(), count=0, seconds=20):
+        order = {"op": op, "machines": machines, "commands": list(commands), "count": count, "seconds": seconds}
         self.p.stdin.write(json.dumps(order) + "\n")
         self.p.stdin.flush()
         return self.line()
@@ -48,6 +49,13 @@ def main():
     # A command that is too long is not run, and its machine goes on.
     assert rack.run([again[0]], ["#" * 70000]) == [(126, "the command is longer than 64 kB", "")]
     assert rack.run([again[0]], ["cat f"]) == [(0, f"start\n{copies[2]}\n", "")]
+
+    # A machine that has waited goes on as if it had not, even with a busy program in the background.
+    rack.run([again[0]], ["(while :; do :; done) & date +%s > at"])
+    waited = rack.order("fork", [again[0]], count=1)["machines"] + [again[0]]
+    time.sleep(15)
+    ended = rack.order("run", waited, ["echo $(($(date +%s) - $(cat at)))"] * 2, seconds=2)["ended"]
+    assert all(not e["error"] and int(e["output"]) < 5 for e in ended), ended
 
     for bad in (("run", [again[0]] * 2, ["true"] * 2), ("run", [again[0]], []), ("dance", [])):
         assert rack.order(*bad)["error"], bad
