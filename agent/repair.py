@@ -28,6 +28,7 @@ SYSTEM = (
     "The repair has to be in /work: in the end, only its files are tested in a clean machine."
 )
 SHOWN = 6000
+MOST = 996  # copies: a rack holds 1000 machines, and the first, the clean one and two to confirm a winner are needed
 LARGEST = 32 << 20  # bytes of a repaired program, packed
 PIECE = 45000  # bytes of a file in one command or its output, which hold 64 KiB of base64
 
@@ -284,6 +285,8 @@ def main():
     p.add_argument("--steps", type=int, default=6, help="commands in each copy")
     p.add_argument("--save", default="build/repaired.tar.gz", type=pathlib.Path, help="where /work of the winner goes")
     o = p.parse_args()
+    if not 0 <= o.copies <= MOST:
+        p.error(f"--copies has to be from 0 to {MOST}")
     key = os.environ.get("ANTHROPIC_API_KEY") or sys.exit("set ANTHROPIC_API_KEY")
     sys.exit(repair(o, Anthropic(key, o.model)))
 
