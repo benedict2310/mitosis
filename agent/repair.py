@@ -104,14 +104,15 @@ def put(files):
 
 
 def archive(rack, machine):
-    """/work as a .tar.gz, exactly as it is in the machine. The AI chose its contents, so unpack it with care."""
+    """Stops the machine's programs and gives /work as a .tar.gz. The AI chose its contents, so unpack it with care."""
     def run(command):
         e = rack.order("run", [machine], [command])["ended"][0]
         if e["error"] or e["code"] != 0 or e["late"]:
             raise RuntimeError(f"the repaired program could not be read: {e['error'] or show(e)}")
         return e["output"]
 
-    size = int(run("tar czf /tmp/repaired.tar.gz -C /work . && wc -c < /tmp/repaired.tar.gz"))
+    run("kill -9 -1; true")  # programs in the background could print into what is read here
+    size = int(run("tar czf /tmp/repaired.tar.gz -C /work . 2>/dev/null && wc -c < /tmp/repaired.tar.gz"))
     return b"".join(base64.b64decode(run(f"tail -c +{at + 1} /tmp/repaired.tar.gz | head -c {PIECE} | base64"))
                     for at in range(0, size, PIECE))
 
@@ -245,6 +246,7 @@ def repair(o, model):
     def tell(what, **more):
         print(json.dumps({"event": what, **more}), flush=True)
 
+    o.save.parent.mkdir(parents=True, exist_ok=True)
     rack = Rack(o.linux, o.kernel, o.initrd)
     try:
         for command in put(files):

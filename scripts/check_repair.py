@@ -18,11 +18,13 @@ FIX = r"""cd /work && sed -i -e 's/for order in other:/for order in list(other):
  -e 's/order\["name"\], price, n/order["name"], order["price"], n/' \
  -e 's/^        mine.append/        if count: mine.append/' \
  -e 's/key=lambda o: o\["price"\]/key=lambda o: -o["price"] if side == "buy" else o["price"]/' book.py"""
+# Leaves a socket behind, and a program that keeps printing.
+BUSY = "python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"socket\")' && { (while :; do echo noise; sleep 0.01; done) & }"
 COMMANDS = {
     "cheat": "echo > /work/test_book.py",
     "break": "reboot -f",
     "hang": "touch /work/seen; exit 3",
-    "fix": f"test \"$(cat /work/note)\" = lead && {FIX} && printf '\\377\\000' > data && ln -s book.py link",
+    "fix": f"test \"$(cat /work/note)\" = lead && {FIX} && printf '\\377\\000' > data && ln -s book.py link && {BUSY}",
 }
 
 
@@ -67,7 +69,7 @@ def main():
             f.write("\n" + "# filler\n" * 12000)
         # Tests that only a test runner finds.
         pathlib.Path(task, "test_more.py").write_text(MORE)
-        check(pathlib.Path(task), pathlib.Path(saved, "repaired.tar.gz"))
+        check(pathlib.Path(task), pathlib.Path(saved, "new", "repaired.tar.gz"))
 
 
 def check(task, save):
