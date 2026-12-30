@@ -13,7 +13,7 @@ SUMS = {
 
 
 def data(name):
-    return (HERE / name).read_bytes()
+    return (HERE / f"test_{name}").read_bytes()
 
 
 class Tests(unittest.TestCase):

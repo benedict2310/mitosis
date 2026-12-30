@@ -65,17 +65,18 @@ def text(rows):
 
 def main():
     here = pathlib.Path(__file__).parent / "tasks/logs"
+    # Named like tests, so that agent/repair.py puts them back before it runs the tests.
     r = random.Random(2)
     sums = {}
     for name, count in (("a", 12), ("b", 60), ("c", 300), ("d", 900), ("e", 2000)):
         made = rows(r, count)
-        (here / f"{name}.log").write_bytes(pack(made, r.randrange(256)))
+        (here / f"test_{name}.log").write_bytes(pack(made, r.randrange(256)))
         if name in "ab":
-            (here / f"{name}.csv").write_text(text(made))
+            (here / f"test_{name}.csv").write_text(text(made))
         else:
             sums[name] = hashlib.sha256(text(made).encode()).hexdigest()
     old = "".join(f"{at} {c} {v}{' ?' if d else ''}\n" for at, c, v, d in rows(r, 5))
-    (here / "old.log").write_text("WL1\n" + old)
+    (here / "test_old.log").write_text("WL1\n" + old)
     print(json.dumps(sums, indent=4))
 
 
