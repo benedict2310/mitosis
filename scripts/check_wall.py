@@ -43,6 +43,8 @@ def check(run, url):
     assert [code(p) for p in ("run?from=-1", "run?from=x", "wall.py", "../README.md")] == [400, 400, 404, 404]
     server, key = url.rstrip("/").rsplit("/", 1)
     assert len(key) > 20
+    with urllib.request.urlopen(f"{server}/{key}?replay=10", timeout=10) as r:
+        assert r.url == url + "?replay=10", "the page needs the slash to find the run"
     url = server
     assert [code(p) for p in ("/", "/run", "//run", "/wrong/", f"/{key[:-1]}/run", f"/?{key}", "/%C3%A9/", f"/{key}/run")] == [403] * 7 + [200]
 

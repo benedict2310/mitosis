@@ -18,15 +18,18 @@ class Wall(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urllib.parse.urlsplit(self.path)
-        key, _, page = url.path[1:].partition("/")
+        key, slash, page = url.path[1:].partition("/")
         if not secrets.compare_digest(key.encode(), self.key.encode()):
             self.answer(403, "text/plain", b"open the whole link that wall.py printed\n")
+        elif not slash:
+            # The page finds the run by an address relative to its own.
+            self.answer(308, "text/plain", b"", {"Location": f"/{key}/" + (url.query and "?" + url.query)})
         elif page == "":
             self.answer(200, "text/html; charset=utf-8", PAGE.read_bytes())
         elif page == "run":
             at = urllib.parse.parse_qs(url.query).get("from", ["0"])[0]
             if at.isdecimal() and len(at) < 16:
-                self.answer(200, "application/x-ndjson", self.lines(int(at)))
+                self.answer(200, "application/x-ndjson", self.lines(int(at)), {"X-Age": str(self.age())})
             else:
                 self.answer(400, "text/plain", b"from has to be a number\n")
         else:
@@ -51,12 +54,13 @@ class Wall(http.server.BaseHTTPRequestHandler):
         except FileNotFoundError:
             return 0
 
-    def answer(self, code, kind, body):
+    def answer(self, code, kind, body, more={}):
         self.send_response(code)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Age", str(self.age()))
+        for name, value in more.items():
+            self.send_header(name, value)
         self.send_header("X-Content-Type-Options", "nosniff")
         # What the AI and its machines print is shown as text only. This is a second line of defence.
         self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'")
