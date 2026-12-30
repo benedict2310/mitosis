@@ -88,17 +88,54 @@ pub fn FrozenShell.fork(f: FrozenShell) -> Shell needs { Kvm } fails { MachineEr
 
 pub fn FrozenShell.close(move f: FrozenShell) needs { Kvm } { match f { FrozenShell { c, desk: _ } => c.close() } }
 
+/// A copy that goes on after command `number` worked in it.
+pub linear struct Survivor { pub number: u64, pub shell: Shell }
+
 /// Runs each command in its own copy of the machine, all from the same moment. A command that takes
-/// its machine down, such as `reboot`, fails alone.
-pub fn FrozenShell.each(f: FrozenShell, commands: Vec<str>, ms: u32) -> Vec<std.Result<Outcome, MachineError>> needs { Kvm, std.tasks.Tasks } {
-    std.tasks.par_map_dynamic(commands[..], 1, { c: str => f.alone(c, ms) })
+/// its machine down, such as `reboot`, fails alone. The copy of the first command in the list that
+/// worked stays as it is in `best`, a channel with room for one. The others stop as soon as they are
+/// done, because each holds memory and open files that later copies need.
+pub fn FrozenShell.each(f: FrozenShell, commands: Vec<str>, ms: u32, best: std.sync.Channel<Survivor>) -> Vec<std.Result<Outcome, MachineError>>
+    needs { Kvm, std.tasks.Tasks }
+{
+    let numbers: Vec<u64> = []
+    for i in 0..commands.len() { numbers.push(i) }
+    std.tasks.par_map_dynamic(numbers[..], 1, { n: u64 => f.alone(n, commands[n], ms, best) })
 }
 
-priv fn FrozenShell.alone(f: FrozenShell, command: str, ms: u32) -> std.Result<Outcome, MachineError> needs { Kvm } {
+priv fn FrozenShell.alone(f: FrozenShell, number: u64, command: str, ms: u32, best: std.sync.Channel<Survivor>) -> std.Result<Outcome, MachineError>
+    needs { Kvm }
+{
     try {
         let s = f.fork()?
         let o = try { s.run(command, ms)? } catch { e => { s.stop(); fail e } }
-        s.stop()
+        if o.ok() { hand_over(Survivor { number, shell: s }, best) } else { s.stop() }
         .Ok(o)
     } catch { e => .Err(e) }
+}
+
+pub fn Survivor.stop(move s: Survivor) needs { Kvm } { match s { Survivor { number: _, shell } => shell.stop() } }
+
+/// Puts `s` in `best`, unless an earlier command's copy is there. Many tasks do this at once.
+priv fn hand_over(move s: Survivor, best: std.sync.Channel<Survivor>) needs { Kvm } {
+    match best.try_send(move s) {
+        .Ok(_) => {}
+        .Err(.Closed { item }) => item.stop()
+        .Err(.Full { item }) => match best.try_recv() {
+            .Ok(other) => {
+                if other.number < item.number { item.stop(); hand_over(other, best) }
+                else { other.stop(); hand_over(item, best) }
+            }
+            .Err(_) => hand_over(item, best)
+        }
+    }
+}
+
+/// Takes the copy that [[FrozenShell.each]] kept, if a command worked.
+pub fn take(move best: std.sync.Channel<Survivor>) -> Option<Survivor> needs { Kvm } {
+    let kept: Option<Survivor> = .None
+    std.sync.Channel.close_drain(move best, { move s =>
+        if std.mem.replace(mut kept, .Some(s)) is .Some(old) { old.stop() }
+    })
+    kept
 }

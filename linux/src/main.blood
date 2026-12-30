@@ -19,6 +19,7 @@ priv enum Cli {
         @cli.Command(help: "root file system with a shell, from scripts/build_shell.sh") initrd: str,
         @cli.Command(value_name: "FILE", help: "shell script to run before the fork") setup: str,
         @cli.Command(value_name: "FILE", help: "commands to try, one on each line") each: str,
+        @cli.Command(value_name: "FILE", help: "shell script to run next in the copy of the first command that worked") then: Option<str>,
         @cli.Command(default: "30", value_name: "S", help: "seconds that each command may take") seconds: u32,
     },
     @cli.Command(help: "Play futures for a game on another computer")
@@ -94,7 +95,7 @@ priv fn show(o: Outcome) -> str {
     "$how: ${str.from_utf8_lossy(o.output[..]).trim_end()}"
 }
 
-priv struct Trial { kernel: str, initrd: str, setup: str, each: str, seconds: u32 }
+priv struct Trial { kernel: str, initrd: str, setup: str, each: str, then: Option<str>, seconds: u32 }
 
 /// Runs a script and prints how it ended. False if it failed, or hung or shut down its machine.
 priv fn script_ok(name: str, mut s: Shell, script: str, ms: u32) -> bool
@@ -126,8 +127,19 @@ priv fn try_each(t: Trial) -> u8
     start = std.sys.Clock.now()
     let moment = s.freeze()?
     defer { moment.close() }
-    let ends = moment.each(commands, t.seconds * 1000)
+    let best: std.sync.Channel<Survivor> = std.sync.Channel.new(1)
+    let ends = moment.each(commands, t.seconds * 1000, best)
     let took = since(start)
+    let .Some(chosen) = take(move best) else { return if report(ends, took)? { 1 } else { 2 } }
+    defer { chosen.stop() }
+    let all_ran = report(ends, took)?
+    let .Some(then) = t.then else { return if all_ran { 0 } else { 2 } }
+    let ok = script_ok("went on in ${chosen.number}", mut chosen.shell, std.sys.Fs.read_text(then)?, t.seconds * 1000)?
+    if !all_ran { 2 } else if ok { 0 } else { 1 }
+}
+
+/// Prints how each command ended. False if this computer kept one from running.
+priv fn report(ends: Vec<std.Result<Outcome, MachineError>>, took: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
     let worked = 0u32
     let all_ran = true
     for i in 0..ends.len() {
@@ -137,7 +149,7 @@ priv fn try_each(t: Trial) -> u8
         }
     }
     say("$worked of ${ends.len()} commands worked, in $took ms")?
-    if !all_ran { 2 } else if worked == 0 { 1 } else { 0 }
+    all_ran
 }
 
 priv fn complain(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("linux: $message"); 2 }
@@ -154,8 +166,8 @@ priv fn start(c: Cli) -> u8
             if nodes is .Some(list) { for one in list.split(",") { crew.push(one.clone()) } }
             serve_doom(at, std.sys.Fs.read(kernel)?, std.sys.Fs.read(initrd)?, link.read_key(.Peer, token_file)?, crew)?
         }
-        .Try { kernel, initrd, setup, each, seconds } =>
-            try_each(Trial { kernel: kernel.clone(), initrd: initrd.clone(), setup: setup.clone(), each: each.clone(), seconds })?
+        .Try { kernel, initrd, setup, each, then, seconds } =>
+            try_each(Trial { kernel: kernel.clone(), initrd: initrd.clone(), setup: setup.clone(), each: each.clone(), then: then.clone(), seconds })?
         .Node { listen, token_file } => { serve_node(listen, token_file)?; 0 }
     }
 }

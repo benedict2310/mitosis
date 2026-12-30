@@ -31,7 +31,7 @@ python3 -c 'import os; os.set_blocking(1, False)'  # as some programs do, but th
 
 # A command, and what is printed for it.
 COPIES = [
-    ("echo 1 | nc 127.0.0.1 9000", r"exit 0: 6"),
+    ("echo 1 | nc 127.0.0.1 9000; exit 1", r"exit 1: 6"),
     ("echo 10 | nc 127.0.0.1 9000; echo after > file", r"exit 0: 15"),
     ("cat file; echo 0 | nc 127.0.0.1 9000", r"exit 0: before\n5"),
     ("echo no >&2; exit 3", r"exit 3: no"),
@@ -47,21 +47,25 @@ COPIES = [
     ("reboot -f", r"the machine shut down"),
 ]
 
+# The first command that works is the second one, so its server has counted to 15.
+THEN = "cat file; echo 100 | nc 127.0.0.1 9000"
 
-def run(linux, setup, commands, files=None):
+
+def run(linux, setup, commands, then, files=1024):
     with tempfile.TemporaryDirectory() as made:
         Path(made, "setup").write_text(setup)
         Path(made, "each").write_text("\n".join(commands) + "\n")
+        Path(made, "then").write_text(then)
         return subprocess.run(
             [linux, "try", "--kernel", "build/shell/vmlinux", "--initrd", "build/shell/initrd",
-             "--setup", f"{made}/setup", "--each", f"{made}/each", "--seconds", "20"],
+             "--setup", f"{made}/setup", "--each", f"{made}/each", "--then", f"{made}/then", "--seconds", "20"],
             capture_output=True, text=True, timeout=180,
-            preexec_fn=files and (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (files, files))))
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (files, files)))
 
 
 def main():
     linux = sys.argv[1]
-    done = run(linux, SETUP, [command for command, _ in COPIES])
+    done = run(linux, SETUP, [command for command, _ in COPIES], THEN)
     parts = re.split(r"^(\d+) (?=exit |took |the machine )", done.stdout, flags=re.M)
     ends = {int(n): text for n, text in zip(parts[1::2], parts[2::2])}
     bad = done.returncode != 0
@@ -70,21 +74,31 @@ def main():
         if not re.fullmatch(expected, end):
             bad = True
             print(f"{command!r}: expected {expected!r}, got {end[-300:]!r}")
-    if not re.search(r"^9 of 13 commands worked", done.stdout, flags=re.M):
+    if not re.search(r"^8 of 13 commands worked", done.stdout, flags=re.M):
         bad = True
-    if "0 exit 0: hi" not in run(linux, "umount /proc", ["echo hi"]).stdout:
+    if not done.stdout.endswith("\nwent on in 1: exit 0: after\n115\n"):
+        bad = True
+        print("the copy of the first command that worked did not go on from where it was")
+    many = run(linux, "true", ["true"] * 200, "true", files=256).stdout
+    if "\n200 of 200 commands worked" not in many or "\nwent on in 0: " not in many:
+        bad = True
+        print("copies that worked kept later ones from starting, or a later one was chosen")
+    if "0 exit 0: hi" not in run(linux, "umount /proc", ["echo hi"], "true").stdout:
         bad = True
         print("a machine without /proc lost its output")
-    if run(linux, "exit 4", ["true"]).returncode != 1 or run(linux, "reboot -f", ["true"]).returncode != 1 or \
-            run(linux, "true", ["false"]).returncode != 1:
+    if run(linux, "exit 4", ["true"], "true").returncode != 1 or run(linux, "reboot -f", ["true"], "true").returncode != 1 or \
+            run(linux, "true", ["false"], "true").returncode != 1:
         bad = True
         print("a failed setup, or no command that worked, has to exit with 1")
-    if run(linux, "true", ["false", "true"], files=8).returncode != 2:
+    if run(linux, "true", ["false", "true"], "true", files=8).returncode != 2:
         bad = True
         print("copies that could not start have to exit with 2")
+    if any(run(linux, "true", ["true"], then).returncode != 1 for then in ("exit 3", "reboot -f")):
+        bad = True
+        print("a --then that failed or shut its machine down has to exit with 1")
     if bad:
         sys.exit(f"exit {done.returncode}\n{done.stdout[-1500:]}\n{done.stderr[-1500:]}")
-    print("each copy went on from the same moment, and none disturbed another")
+    print("each copy went on from the same moment, none disturbed another, and one that worked went on")
 
 
 main()
