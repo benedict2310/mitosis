@@ -89,6 +89,12 @@ def main():
     if run(linux, "exit 4", ["true"], "true").returncode != 1 or run(linux, "true", ["false"], "true").returncode != 1:
         bad = True
         print("a failed setup, or no command that worked, has to exit with 1")
+    if run(linux, "true", ["false", "true"], "true", files=8).returncode != 2:
+        bad = True
+        print("copies that could not start have to exit with 2")
+    if any(run(linux, "true", ["true"], then).returncode != 1 for then in ("exit 3", "reboot -f")):
+        bad = True
+        print("a --then that failed or shut its machine down has to exit with 1")
     if bad:
         sys.exit(f"exit {done.returncode}\n{done.stdout[-1500:]}\n{done.stderr[-1500:]}")
     print("each copy went on from the same moment, none disturbed another, and one that worked went on")
