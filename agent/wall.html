@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI attempts</title>
+<style>
+:root { color-scheme: dark; --bg: #08090b; --tile: #101216; --line: #2a2d33; --text: #f1f1ee; --soft: #a3a6ad; --life: #58e08a; --death: #ff4b3e; --think: #7fb2ff; --run: #f2c14e; }
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, sans-serif; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 24px; padding: 14px 20px; }
+h1 { margin: 0; font-size: 17px; }
+#say { flex: 1; color: var(--soft); min-width: 240px; }
+#say.life { color: var(--life); }
+#say.death { color: var(--death); }
+#score { display: flex; gap: 22px; font-variant-numeric: tabular-nums; color: var(--soft); }
+#score b { font-size: 24px; color: var(--text); }
+#lead { padding: 0 20px 12px; }
+#lead .tile { height: 60vh; }
+#lead.forked .tile { height: 92px; }
+#wall { flex: 1; min-height: 0; overflow: auto; display: grid; gap: 10px; padding: 0 20px 20px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); grid-auto-rows: minmax(170px, 1fr); }
+#wall.many { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); grid-auto-rows: 110px; }
+.tile { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; overflow: hidden; text-align: left; font: inherit; color: inherit; background: var(--tile); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+.tile:hover { border-color: var(--soft); }
+.tile:focus-visible, #close:focus-visible { outline: 2px solid var(--life); outline-offset: 2px; }
+.top { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; white-space: nowrap; }
+.state::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: currentColor; }
+.thinking .state { color: var(--think); }
+.running .state { color: var(--run); }
+.waiting .state, .stopped .state { color: var(--soft); }
+.down .state { color: var(--death); }
+.won .state, .passed .state { color: var(--life); }
+.won { border: 2px solid var(--life); }
+.stopped, .down { opacity: .5; }
+.plan { flex: none; font-size: 13px; line-height: 1.35; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.many .plan { -webkit-line-clamp: 3; }
+.many .screen { display: none; }
+pre { margin: 0; font: 11.5px/1.4 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.screen { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; color: var(--soft); }
+dialog { width: min(1000px, 94vw); height: 88vh; padding: 0; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
+dialog::backdrop { background: #000a; }
+#bar { position: sticky; top: 0; display: flex; justify-content: space-between; gap: 20px; padding: 14px 18px; background: var(--bg); border-bottom: 1px solid var(--line); }
+#close { font: inherit; color: inherit; background: #16181c; border: 1px solid var(--line); border-radius: 7px; padding: 4px 12px; cursor: pointer; align-self: start; }
+#log { padding: 14px 18px; display: grid; gap: 14px; }
+#log .in { color: var(--text); }
+#log .out { color: var(--soft); border-left: 2px solid var(--line); padding-left: 10px; }
+#log .good { color: var(--life); }
+@media (prefers-reduced-motion: no-preference) { .thinking .state::before, .running .state::before { animation: beat 1.2s ease-in-out infinite; } @keyframes beat { 50% { opacity: .25; } } }
+</style>
+<header>
+  <h1>AI attempts</h1>
+  <span id="say" role="status">Waiting for a run</span>
+  <div id="score"><span><b id="live">0</b> at work</span><span><b id="commands">0</b> commands</span><span><b id="clock">0:00</b></span></div>
+</header>
+<section id="lead" aria-label="The first machine"></section>
+<main id="wall" aria-label="The copies"></main>
+<dialog id="more"><div id="bar"><span id="title"></span><button id="close">Close</button></div><div id="log"></div></dialog>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const el = (tag, name, text = '') => { const e = document.createElement(tag); e.className = name; e.textContent = text; return e; };
+const STATES = { thinking: 'thinking', waiting: 'waiting for the others', running: 'running', passed: 'checking in a clean machine', won: 'solved it', stopped: 'stopped', down: 'machine went down' };
+
+const speed = Number(new URLSearchParams(location.search).get('replay')) || 0;
+const machines = new Map();
+let begin = null, forked = false, end = null, commands = 0, shown = null;
+let first = 0;       // when the run began, by this page's clock
+
+function add(id, name, plan, where) {
+  const tile = el('button', 'tile'), top = el('div', 'top'), state = el('span', 'state');
+  const text = el('pre', ''), screen = el('div', 'screen');
+  top.append(el('span', '', name), state);
+  screen.append(text);
+  tile.append(top);
+  if (plan) tile.append(el('div', 'plan', plan));
+  tile.append(screen);
+  const m = { id, name, plan, tile, state, text, log: [], tail: '' };
+  tile.onclick = () => { shown = m; $('title').textContent = plan ? `${name}: ${plan}` : name; $('log').replaceChildren(...m.log.map(entry)); $('more').showModal(); };
+  machines.set(id, m);
+  where.append(tile);
+  set(m, 'thinking');
+}
+function set(m, state) { m.now = state; m.tile.className = 'tile ' + state; m.state.textContent = STATES[state]; }
+const entry = ([kind, text]) => el('pre', kind, text);
+function write(m, kind, text) {
+  if (!text) return;
+  m.log.push([kind, text]);
+  // Only the last lines fit in a tile, and too much text would slow the page down.
+  m.tail = (m.tail + '\n\n' + text.trim()).slice(-(m.id ? 1500 : 6000));
+  m.text.textContent = m.tail.trimStart();
+  if (shown === m) $('log').append(entry([kind, text]));
+}
+function say(text, name = '') { $('say').textContent = text; $('say').className = name; }
+
+function take(e) {
+  const m = machines.get(e.machine);
+  switch (e.event) {
+    case 'begin':
+      begin = e;
+      add(0, 'The first machine', '', $('lead'));
+      write(machines.get(0), 'in', e.task);
+      say(`One AI at work. If it is stuck after ${e.alone} commands, its machine is copied ${e.copies} times`);
+      break;
+    case 'fork':
+      if (!forked) {
+        forked = true;
+        $('lead').className = 'forked';
+        $('wall').className = begin.copies > 60 ? 'many' : '';
+        set(machines.get(e.source), 'stopped');
+        machines.get(e.source).state.textContent = 'stuck, and copied';
+        say(`Stuck. Each of ${begin.copies} copies now tries a different approach`);
+      }
+      add(e.machine, `Copy ${machines.size}`, e.approach, $('wall'));
+      break;
+    case 'reply':
+      write(m, 'says', e.says);
+      if (e.command !== null) write(m, 'in', '$ ' + e.command);
+      set(m, 'waiting');
+      break;
+    case 'run': for (const id of e.machines) set(machines.get(id), 'running'); break;
+    case 'command':
+      commands++;
+      write(m, 'out', (e.output + (e.late ? '\n[out of time]' : '')).trim());
+      if (e.lost) set(m, 'down');
+      break;
+    case 'tests':
+      set(m, e.lost ? 'down' : e.passed ? 'passed' : 'thinking');
+      if (e.passed) write(m, 'good', 'The tests pass.');
+      break;
+    case 'clean':
+      write(m, e.passed ? 'good' : 'out', e.passed ? 'They pass in a clean machine too.' : 'They fail in a clean machine:\n' + e.output);
+      set(m, e.passed ? 'passed' : 'thinking');
+      break;
+    case 'end':
+      end = e;
+      for (const o of machines.values()) if (o.id === e.winner) set(o, 'won'); else if (o.now !== 'down' && !(forked && o.id === 0)) set(o, 'stopped');
+      if (machines.has(e.winner)) machines.get(e.winner).tile.scrollIntoView({ block: 'nearest' });
+      if (e.error) say('The run failed: ' + e.error, 'death');
+      else if (e.winner === null) say('Nobody solved it', 'death');
+      else say(`${machines.get(e.winner).name} solved it, and passed in a clean machine`, 'life');
+  }
+}
+
+const waiting = [];
+function tick() {
+  const now = (performance.now() - first) / 1000 * (speed || 1);
+  while (waiting.length && (!speed || waiting[0].at <= now)) {
+    take(waiting.shift());
+  }
+  const s = Math.floor(end ? end.at : begin ? now : 0);
+  $('clock').textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  $('commands').textContent = commands;
+  $('live').textContent = [...machines.values()].filter(m => ['thinking', 'waiting', 'running', 'passed'].includes(m.now)).length;
+}
+async function follow() {
+  let at = 0;
+  for (;;) {
+    let more = false;
+    const start = at;
+    try {
+      const r = await fetch('run?from=' + at);
+      if (r.ok) {
+        const data = await r.arrayBuffer();
+        at += data.byteLength;
+        more = data.byteLength > 0;
+        for (const line of new TextDecoder().decode(data).split('\n')) if (line) waiting.push(JSON.parse(line));
+        // The page may be opened partway through a run.
+        if (more && !speed) first = performance.now() - (waiting.at(-1).at + Number(r.headers.get('X-Age'))) * 1000;
+        else if (more && start === 0) first = performance.now();
+      }
+    } catch { /* the server may come back */ }
+    if (end || waiting.some(e => e.event === 'end')) return;
+    if (!more) await new Promise(done => setTimeout(done, 500));
+  }
+}
+$('close').onclick = () => $('more').close();
+$('more').onclose = () => { shown = null; };
+setInterval(tick, 100);
+follow();
+</script>
+</html>

@@ -52,3 +52,4 @@ jobs:
       - run: ./scripts/check_shell.py ./build/linux
       - run: ./scripts/check_rack.py ./build/linux
       - run: ./scripts/check_repair.py ./build/linux
+      - run: ./scripts/check_wall.py
