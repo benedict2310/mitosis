@@ -156,7 +156,7 @@ The script in `--setup` runs once. The machine is then frozen with its files, me
 ANTHROPIC_API_KEY=... ./agent/repair.py --task agent/tasks/orders --model MODEL
 ```
 
-An AI works on a broken program in one Linux machine. If its tests still fail after 4 commands (`--alone`), the machine is forked 20 times (`--copies`) and the AI tries a different approach in each copy, for up to 6 commands (`--steps`). The tests are put back and run after every command. The first copy to pass them wins, and the others stop. Its files are saved to `build/repaired.tar.gz` (`--save`). Each event is printed as a line of JSON. The AI runs outside the machines, which have no network and never see the key.
+An AI works on a broken program in one Linux machine. If its tests still fail after 4 commands (`--alone`), the machine is forked 20 times (`--copies`) and the AI tries a different approach in each copy, for up to 6 commands (`--steps`). The tests are put back and run after every command. The first copy to pass them wins if its files also pass in a clean machine that the AI never touched, because the AI could have changed Python in its own. So a repair cannot depend on a running program or on files outside `/work`. The program and its tests share one process, so a program written to cheat could still pass: read the repair before using it. The other copies stop. The winner's files are saved to `build/repaired.tar.gz` (`--save`). Each event is printed as a line of JSON. The AI runs outside the machines, which have no network and never see the key.
 
 It drives `linux rack`, which runs commands in machines and forks them by JSON orders on standard input. `scripts/check_repair.py build/linux` checks the loop with a scripted model, without a key.
 

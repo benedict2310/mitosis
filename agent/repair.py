@@ -24,9 +24,11 @@ RUN = {
 SYSTEM = (
     "You repair a program in a small Linux machine with sh, busybox and Python, and no network. "
     "Use the run tool, with one command each time. After each command, the tests are run and you see their result. "
-    "Do not edit the tests: they are put back before each run."
+    "Do not edit the tests: they are put back before each run. "
+    "The repair has to be in /work: in the end, only its files are tested in a clean machine."
 )
 SHOWN = 6000
+LARGEST = 32 << 20  # bytes of a repaired program, packed
 PIECE = 45000  # bytes of a file in one command or its output, which hold 64 KiB of base64
 
 
@@ -86,13 +88,14 @@ class Attempt:
     def __init__(self, machine, messages, approach=""):
         self.machine, self.messages, self.approach = machine, messages, approach
         self.passed = self.lost = False
+        self.program = b""
 
 
-def put(files):
-    """Commands that write `files` to /work, each short enough for a machine to take."""
-    commands = ["mkdir -p /work"]
+def put(files, where="/work"):
+    """Commands that write `files` to `where`, each short enough for a machine to take."""
+    commands = [f"mkdir -p {where}"]
     for name, data in files.items():
-        path = shlex.quote(f"/work/{name}")
+        path = shlex.quote(f"{where}/{name}")
         for at in range(0, max(len(data), 1), PIECE):
             piece = base64.b64encode(data[at:at + PIECE]).decode()
             more = f"echo {piece} | base64 -d {'>>' if at else '>'} {path}"
@@ -103,18 +106,38 @@ def put(files):
     return commands
 
 
+class Unfit(Exception):
+    """The AI's machine did not give a program that can be used."""
+
+
 def archive(rack, machine):
-    """Stops the machine's programs and gives /work as a .tar.gz. The AI chose its contents, so unpack it with care."""
+    """Stops the machine's programs and gives /work as a .tar.gz. The AI controls the machine and so every byte of it."""
     def run(command):
         e = rack.order("run", [machine], [command])["ended"][0]
         if e["error"] or e["code"] != 0 or e["late"]:
-            raise RuntimeError(f"the repaired program could not be read: {e['error'] or show(e)}")
+            raise Unfit(f"/work could not be read: {e['error'] or show(e)}")
         return e["output"]
 
     run("kill -9 -1; true")  # programs in the background could print into what is read here
-    size = int(run("tar czf /tmp/repaired.tar.gz -C /work . 2>/dev/null && wc -c < /tmp/repaired.tar.gz"))
-    return b"".join(base64.b64decode(run(f"tail -c +{at + 1} /tmp/repaired.tar.gz | head -c {PIECE} | base64"))
-                    for at in range(0, size, PIECE))
+    size = run("tar czf /tmp/repaired.tar.gz -C /work . 2>/dev/null && wc -c < /tmp/repaired.tar.gz")
+    try:
+        if int(size) > LARGEST:
+            raise Unfit(f"/work is larger than {LARGEST >> 20} MB when packed")
+        return b"".join(base64.b64decode(run(f"tail -c +{at + 1} /tmp/repaired.tar.gz | head -c {PIECE} | base64"))
+                        for at in range(0, int(size), PIECE))
+    except ValueError:
+        raise Unfit("/work could not be read") from None
+
+
+# Never writes outside /work, even through links in the archive.
+UNPACK = "python3 -c 'import tarfile; tarfile.open(\"/tmp/new/work.tar.gz\").extractall(\"/work\", filter=\"tar\")'"
+
+
+def checker(tests):
+    """A command that runs `tests` in /work. It loads unittest first and ignores compiled files there, so that only
+    the program itself can change what the tests do."""
+    code = 'import sys, unittest; sys.path.insert(0, ""); unittest.main(None)'
+    return f"cd /work && python3 -P -X pycache_prefix=/tmp/compiled -c {shlex.quote(code)} " + " ".join(shlex.quote(n) for n in tests)
 
 
 def show(e):
@@ -131,14 +154,18 @@ def user(messages, text):
 
 
 class Repair:
-    def __init__(self, rack, model, tests, check, tell):
-        self.rack, self.model, self.tests, self.check, self.tell = rack, model, tests, check, tell
+    def __init__(self, rack, model, tests, clean, tell):
+        """`clean` is a machine that the AI never touches."""
+        self.rack, self.model, self.tests, self.clean, self.tell = rack, model, tests, clean, tell
 
     def judge(self, attempts):
         """Puts the tests back and runs them. Gives what they printed."""
         last = {}
         ready = attempts
-        for command in [*put(self.tests), f"cd /work && {self.check}"]:
+        # Python would load a directory or a compiled module of the same name instead of a test.
+        names = [shlex.quote("/work/" + n.removesuffix(".py")) for n in self.tests]
+        clear = "rm -rf " + " ".join(f"{n} {n}.*" for n in names)
+        for command in [clear, *put(self.tests), checker(self.tests)]:
             ended = self.rack.order("run", [a.machine for a in ready], [command] * len(ready))["ended"] if ready else []
             for a, e in zip(ready, ended):
                 last[a.machine] = e
@@ -146,6 +173,27 @@ class Repair:
                 a.passed = not a.lost and e["code"] == 0 and not e["late"]
             ready = [a for a in ready if a.passed]
         return [last[a.machine] for a in attempts]
+
+    def confirm(self, a):
+        """Tests the program of `a` in a clean machine, because the AI could have changed Python in its own.
+        Gives the reason if it fails there. If it passes, `a.program` is what was tested."""
+        copy, clean = (self.rack.order("fork", [m], count=1)["machines"][0] for m in (a.machine, self.clean))
+        judged = Attempt(clean, [])
+        try:
+            program = archive(self.rack, copy)
+            for command in [*put({"work.tar.gz": program}, "/tmp/new"), UNPACK]:
+                e = self.rack.order("run", [clean], [command])["ended"][0]
+                if e["error"] or e["code"] != 0 or e["late"]:
+                    raise Unfit(f"/work could not be copied: {e['error'] or show(e)}")
+            why = show(self.judge([judged])[0])
+            if judged.passed:
+                a.program = program
+        except Unfit as e:
+            why = str(e)
+        self.rack.order("stop", [copy, clean])
+        a.passed = judged.passed
+        self.tell("clean", machine=a.machine, passed=a.passed, output=why)
+        return "" if a.passed else why
 
     def step(self, attempts):
         """One command in each machine, all at once, then the tests."""
@@ -174,6 +222,10 @@ class Repair:
             self.tell("tests", machine=a.machine, passed=a.passed, lost=a.lost)
             results = [{"type": "tool_result", "tool_use_id": u["id"], "content": "Not run: use one command each time."} for u in uses]
             results[0]["content"] = f"{show(e)}\n\nTests:\n{show(t)}"
+            if a.passed and not any(b.program for b in attempts):
+                why = self.confirm(a)
+                if why:
+                    results[0]["content"] += f"\n\nBut they fail in a clean machine that has only your /work:\n{why}"
             a.messages = a.messages + [{"role": "user", "content": results}]
 
     def approaches(self, lead, copies):
@@ -210,7 +262,7 @@ class Repair:
             self.tell("fork", source=lead.machine, machine=a.machine, approach=a.approach)
         for _ in range(steps):
             self.step(attempts)
-            won = [a for a in attempts if a.passed]
+            won = [a for a in attempts if a.program]
             if won:
                 self.rack.order("stop", [a.machine for a in attempts if a is not won[0] and not a.lost])
                 return won[0]
@@ -241,7 +293,6 @@ def repair(o, model):
     tests = {n: d for n, d in files.items() if n.startswith("test_")}
     if not tests:
         sys.exit("the task has no test_*.py")
-    check = "python3 -m unittest " + " ".join(shlex.quote(n) for n in tests)
 
     def tell(what, **more):
         print(json.dumps({"event": what, **more}), flush=True)
@@ -249,15 +300,16 @@ def repair(o, model):
     o.save.parent.mkdir(parents=True, exist_ok=True)
     rack = Rack(o.linux, o.kernel, o.initrd)
     try:
+        clean = rack.order("fork", [rack.first], count=1)["machines"][0]
         for command in put(files):
             e = rack.order("run", [rack.first], [command])["ended"][0]
             if e["error"] or e["code"] != 0 or e["late"]:
                 raise RuntimeError(f"the program could not be copied into the machine: {e['error'] or show(e)}")
-        won = Repair(rack, model, tests, check, tell).go((o.task / "TASK.md").read_text(), o.alone, o.copies, o.steps)
+        won = Repair(rack, model, tests, clean, tell).go((o.task / "TASK.md").read_text(), o.alone, o.copies, o.steps)
         if won is None:
             tell("end", winner=None)
             return 1
-        o.save.write_bytes(archive(rack, won.machine))
+        o.save.write_bytes(won.program)
         tell("end", winner=won.machine, approach=won.approach, saved=str(o.save))
         return 0
     finally:

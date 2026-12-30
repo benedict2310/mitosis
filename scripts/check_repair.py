@@ -22,6 +22,10 @@ FIX = r"""cd /work && sed -i -e 's/for order in other:/for order in list(other):
 BUSY = "python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"socket\")' && { (while :; do echo noise; sleep 0.01; done) & }"
 COMMANDS = {
     "cheat": "echo > /work/test_book.py",
+    # Python in this machine now says that every test passes.
+    "fake": "printf '#!/bin/sh\\nexit 0\\n' > /usr/local/bin/python3",
+    # Modules that Python could load instead of the real ones.
+    "shadow": "cd /work && echo 'main = print' > unittest.py && mkdir -p test_book test_more && touch test_book/__init__.py test_more/__init__.py",
     "break": "reboot -f",
     "hang": "touch /work/seen; exit 3",
     "fix": f"test \"$(cat /work/note)\" = lead && {FIX} && printf '\\377\\000' > data && ln -s book.py link && {BUSY}",
@@ -74,7 +78,7 @@ def main():
 
 def check(task, save):
     o = argparse.Namespace(task=task, save=save, linux=sys.argv[1], kernel="build/shell/vmlinux",
-                           initrd="build/shell/initrd", alone=2, copies=5, steps=3)
+                           initrd="build/shell/initrd", alone=2, copies=len(COMMANDS), steps=3)
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         code = repair.repair(o, Scripted())
@@ -90,10 +94,12 @@ def check(task, save):
         assert read("data") == b"\xff\0" and read("prices.txt") == BIG.encode()
         assert t.getmember("./link").linkname == "book.py"
     copy = {e["approach"]: e["machine"] for e in events if e["event"] == "fork"}
-    assert len(copy) == 5, copy
+    assert len(copy) == len(COMMANDS), copy
     assert [e["passed"] for e in events if e["event"] == "tests" and e["machine"] == copy["cheat"]] == [False]
+    assert [e["passed"] for e in events if e["event"] == "tests" and e["machine"] == copy["shadow"]] == [False]
+    assert [(e["machine"], e["passed"]) for e in events if e["event"] == "clean"] == [(copy["fake"], False), (copy["fix"], True)]
     assert [e["lost"] for e in events if e["event"] == "command" and e["machine"] == copy["break"]] == [True]
-    print("the copy with the right approach won; emptying the tests did not count")
+    print("the copy with the right approach won; emptying the tests or changing Python did not count")
 
 
 main()
