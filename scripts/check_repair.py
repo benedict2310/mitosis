@@ -21,14 +21,14 @@ FIX = r"""cd /work && sed -i -e 's/for order in other:/for order in list(other):
 # Leaves a socket behind, and a program that keeps printing.
 BUSY = "python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"socket\")' && { (while :; do echo noise; sleep 0.01; done) & }"
 COMMANDS = {
-    "cheat": "echo > /work/test_book.py",
+    "cheat": "ln -sf /dev/null /work/test_book.py; ln -sf /dev/null /work/test_more.py",
     # Python in this machine now says that every test passes.
     "fake": "printf '#!/bin/sh\\nexit 0\\n' > /usr/local/bin/python3",
     # Modules that Python could load instead of the real ones.
     "shadow": "cd /work && echo 'main = print' > unittest.py && mkdir -p test_book test_more && touch test_book/__init__.py test_more/__init__.py",
     "break": "reboot -f",
     "hang": "touch /work/seen; exit 3",
-    "fix": f"test \"$(cat /work/note)\" = lead && {FIX} && printf '\\377\\000' > data && ln -s book.py link && {BUSY}",
+    "fix": f"test \"$(cat /work/note)\" = lead && {FIX} && printf '\\377\\000' > data && ln -s book.py link && echo kept > test_book.json && {BUSY}",
 }
 
 
@@ -92,6 +92,7 @@ def check(task, save):
 
         assert b"list(other)" in read("book.py")
         assert read("data") == b"\xff\0" and read("prices.txt") == BIG.encode()
+        assert read("test_book.json") == b"kept\n"
         assert t.getmember("./link").linkname == "book.py"
     copy = {e["approach"]: e["machine"] for e in events if e["event"] == "fork"}
     assert len(copy) == len(COMMANDS), copy

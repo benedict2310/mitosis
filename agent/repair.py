@@ -162,9 +162,9 @@ class Repair:
         """Puts the tests back and runs them. Gives what they printed."""
         last = {}
         ready = attempts
-        # Python would load a directory or a compiled module of the same name instead of a test.
+        # Python would load a package or a compiled module of the same name instead of a test.
         names = [shlex.quote("/work/" + n.removesuffix(".py")) for n in self.tests]
-        clear = "rm -rf " + " ".join(f"{n} {n}.*" for n in names)
+        clear = "rm -rf " + " ".join(f"{n}.py {n}.pyc {n}.so {n}.*.so {n}/__init__.*" for n in names)
         for command in [clear, *put(self.tests), checker(self.tests)]:
             ended = self.rack.order("run", [a.machine for a in ready], [command] * len(ready))["ended"] if ready else []
             for a, e in zip(ready, ended):
