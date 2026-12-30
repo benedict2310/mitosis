@@ -65,6 +65,7 @@ class Scripted:
 
 
 def main():
+    links()
     with tempfile.TemporaryDirectory() as task, tempfile.TemporaryDirectory() as saved:
         shutil.copytree("agent/tasks/orders", task, dirs_exist_ok=True)
         # More than one command can hold, in the program and in the tests.
@@ -84,6 +85,24 @@ def main():
         save.symlink_to(other)
         check(pathlib.Path(task), save)
         assert other.read_text() == "mine", "a link at the place to save was followed"
+
+
+def links():
+    """A link in a task must not bring in a file from elsewhere, which would be sent to the model."""
+    for name in ("TASK.md", "book.py", "test_book.py", "more"):
+        with tempfile.TemporaryDirectory() as d:
+            task = pathlib.Path(d, "task")
+            shutil.copytree("agent/tasks/orders", task)
+            secret = pathlib.Path(d, "secret")
+            secret.write_text("private")
+            (task / name).unlink(missing_ok=True)
+            (task / name).symlink_to(secret)
+            try:
+                repair.repair(argparse.Namespace(task=task, linux="false", kernel="", initrd=""), None)
+            except SystemExit as e:
+                assert "is a link" in str(e), e
+            else:
+                raise AssertionError(f"{name} was followed")
 
 
 def check(task, save):
