@@ -73,6 +73,8 @@ def main():
             f.write("\n" + "# filler\n" * 12000)
         # Tests that only a test runner finds.
         pathlib.Path(task, "test_more.py").write_text(MORE)
+        for i in range(500):
+            pathlib.Path(task, f"test_component_{i:03}.py").touch()
         check(pathlib.Path(task), pathlib.Path(saved, "new", "repaired.tar.gz"))
 
 
