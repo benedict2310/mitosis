@@ -204,10 +204,17 @@ class Repair:
         self.tell("clean", machine=a.machine, passed=a.passed, output=why)
         return "" if a.passed else why
 
+    def ask(self, a):
+        reply = self.model.reply(a.messages, True)
+        says = "".join(c.get("text", "") for c in reply)
+        command = next((str(c["input"].get("command", "")) for c in reply if c["type"] == "tool_use"), None)
+        self.tell("reply", machine=a.machine, says=says, command=command)
+        return reply
+
     def step(self, attempts):
         """One command in each machine, all at once, then the tests."""
         with concurrent.futures.ThreadPoolExecutor(20) as pool:
-            replies = list(pool.map(lambda a: self.model.reply(a.messages, True), attempts))
+            replies = list(pool.map(self.ask, attempts))
         calls = []
         for a, reply in zip(attempts, replies):
             a.messages = a.messages + [{"role": "assistant", "content": reply or [{"type": "text", "text": "(nothing)"}]}]
@@ -218,17 +225,18 @@ class Repair:
                 a.messages = user(a.messages, "The tests still fail. Go on with the run tool.")
         if not calls:
             return
+        self.tell("run", machines=[a.machine for a, _ in calls])
         ended = self.rack.order("run", [a.machine for a, _ in calls], [str(u[0]["input"].get("command", "")) for _, u in calls])["ended"]
         alive = []
         for (a, uses), e in zip(calls, ended):
             a.lost = bool(e["error"])
-            self.tell("command", machine=a.machine, command=uses[0]["input"].get("command", ""), code=e["code"], late=e["late"], output=e["output"][-SHOWN:], lost=a.lost)
+            self.tell("command", machine=a.machine, command=uses[0]["input"].get("command", ""), code=e["code"], late=e["late"], output=e["output"][-SHOWN:], lost=a.lost, error=e["error"])
             if not a.lost:
                 alive.append((a, uses, e))
         if not alive:
             return
         for (a, uses, e), t in zip(alive, self.judge([a for a, _, _ in alive])):
-            self.tell("tests", machine=a.machine, passed=a.passed, lost=a.lost)
+            self.tell("tests", machine=a.machine, passed=a.passed, lost=a.lost, output=show(t))
             results = [{"type": "tool_result", "tool_use_id": u["id"], "content": "Not run: use one command each time."} for u in uses]
             results[0]["content"] = f"{show(e)}\n\nTests:\n{show(t)}"
             if a.passed and not any(b.program for b in attempts):
@@ -314,26 +322,38 @@ def repair(o, model):
     if not any(n.endswith(".py") for n in tests):
         sys.exit("the task has no test_*.py")
 
-    def tell(what, **more):
-        print(json.dumps({"event": what, **more}), flush=True)
+    begun = time.monotonic()
 
-    o.save.parent.mkdir(parents=True, exist_ok=True)
-    rack = Rack(o.linux, o.kernel, o.initrd)
+    def tell(what, **more):
+        # One write, because the replies come in from several threads.
+        sys.stdout.write(json.dumps({"event": what, "at": round(time.monotonic() - begun, 2), **more}) + "\n")
+        sys.stdout.flush()
+
+    task = (o.task / "TASK.md").read_text()
+    tell("begin", task=task, alone=o.alone, copies=o.copies, steps=o.steps)
+
+    rack = None
     try:
+        o.save.parent.mkdir(parents=True, exist_ok=True)
+        rack = Rack(o.linux, o.kernel, o.initrd)
         clean = rack.order("fork", [rack.first], count=1)["machines"][0]
         for command in put(files):
             e = rack.order("run", [rack.first], [command])["ended"][0]
             if e["error"] or e["code"] != 0 or e["late"]:
                 raise RuntimeError(f"the program could not be copied into the machine: {e['error'] or show(e)}")
-        won = Repair(rack, model, tests, clean, tell).go((o.task / "TASK.md").read_text(), o.alone, o.copies, o.steps)
+        won = Repair(rack, model, tests, clean, tell).go(task, o.alone, o.copies, o.steps)
         if won is None:
             tell("end", winner=None)
             return 1
         save(won.program, o.save)
         tell("end", winner=won.machine, approach=won.approach, saved=str(o.save))
         return 0
+    except Exception as e:
+        tell("end", winner=None, error=str(e))
+        raise
     finally:
-        rack.close()
+        if rack:
+            rack.close()
 
 
 if __name__ == "__main__":
