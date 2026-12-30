@@ -295,6 +295,8 @@ def main():
     o = p.parse_args()
     if not 0 <= o.copies <= MOST:
         p.error(f"--copies has to be from 0 to {MOST}")
+    if o.save.is_dir():
+        p.error("--save has to be a file, and is a directory")
     key = os.environ.get("ANTHROPIC_API_KEY") or sys.exit("set ANTHROPIC_API_KEY")
     sys.exit(repair(o, Anthropic(key, o.model)))
 
