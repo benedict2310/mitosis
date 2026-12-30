@@ -150,6 +150,16 @@ The script in `--setup` runs once. The machine is then frozen with its files, me
 
 `scripts/check_shell.py build/linux` shows this with a server that counts in memory: each copy goes on from the same count.
 
+## Let an AI try many repairs
+
+```sh
+ANTHROPIC_API_KEY=... ./agent/repair.py --task agent/tasks/orders --model MODEL
+```
+
+An AI works on a broken program in one Linux machine. If its tests still fail after 4 commands (`--alone`), the machine is forked 20 times (`--copies`) and the AI tries a different approach in each copy, for up to 6 commands (`--steps`). The tests are put back and run after every command. The first copy to pass them wins, and the others stop. Each event is printed as a line of JSON. The AI runs outside the machines, which have no network and never see the key.
+
+It drives `linux rack`, which runs commands in machines and forks them by JSON orders on standard input. `scripts/check_repair.py build/linux` checks the loop with a scripted model, without a key.
+
 ## Lose a node
 
 Each node sends a copy of its changed machines to the directory every 5 seconds. If a node goes silent for 20 seconds, the other nodes restart its machines from those copies. Work since the last copy is lost.
@@ -178,6 +188,7 @@ The model check explores millions of states, so it needs the release build and t
 | `linux/c/kvm.c` | The KVM calls they need |
 | `scripts/build_doom.sh`, `guest/doom` | The Linux kernel and Doom that run in those machines |
 | `scripts/build_shell.sh`, `guest/shell` | The Linux machine that runs shell commands |
+| `agent` | The AI that repairs a program in many copies of a machine, and its tasks |
 | `vendor/bloodos` | Pinned BloodOS interpreter |
 | `guest` | Kernel and demo app images, with the app sources |
 

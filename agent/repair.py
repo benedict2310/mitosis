@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""An AI repairs a broken program in a Linux machine. When it is stuck, the machine is forked, and the
+AI tries a different approach in each copy. The tests decide which copies worked.
+
+The AI runs outside the machines, which have no network. ANTHROPIC_API_KEY never enters them."""
+import argparse
+import base64
+import concurrent.futures
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+RUN = {
+    "name": "run",
+    "description": "Run a shell command in the machine and get its output. Files and background programs stay.",
+    "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+}
+SYSTEM = (
+    "You repair a program in a small Linux machine with sh, busybox and Python, and no network. "
+    "Use the run tool, with one command each time. After each command, the tests are run and you see their result. "
+    "Do not edit the tests: they are put back before each run."
+)
+SHOWN = 6000
+
+
+class Anthropic:
+    def __init__(self, key, model):
+        self.key, self.model = key, model
+
+    def reply(self, messages, tools):
+        body = {"model": self.model, "max_tokens": 4096, "system": SYSTEM, "messages": messages, "tools": [RUN]}
+        if not tools:
+            body["tool_choice"] = {"type": "none"}
+        request = urllib.request.Request(
+            "https://api.anthropic.com/v1/messages", json.dumps(body).encode(),
+            {"x-api-key": self.key, "anthropic-version": "2023-06-01", "content-type": "application/json"})
+        for wait in (2, 4, 8, 16, None):
+            try:
+                with urllib.request.urlopen(request, timeout=180) as answer:
+                    return json.load(answer)["content"]
+            except urllib.error.HTTPError as e:
+                if wait is None or e.code not in (429, 500, 502, 503, 504, 529):
+                    raise RuntimeError(f"Anthropic answered {e.code}: {e.read().decode(errors='replace')}") from None
+            except OSError:
+                if wait is None:
+                    raise
+            time.sleep(wait)
+
+
+class Rack:
+    """Linux machines, each under a number."""
+
+    def __init__(self, linux, kernel, initrd):
+        self.p = subprocess.Popen([linux, "rack", "--kernel", kernel, "--initrd", initrd],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.first = self.line()["machines"][0]
+
+    def line(self):
+        line = self.p.stdout.readline()
+        if not line:
+            raise RuntimeError("the machines stopped")
+        answer = json.loads(line)
+        if answer["error"]:
+            raise RuntimeError(answer["error"])
+        return answer
+
+    def order(self, op, machines, commands=(), count=0, seconds=30):
+        self.p.stdin.write(json.dumps({
+            "op": op, "machines": machines, "commands": list(commands), "count": count, "seconds": seconds}) + "\n")
+        self.p.stdin.flush()
+        return self.line()
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait(30)
+
+
+class Attempt:
+    def __init__(self, machine, messages, approach=""):
+        self.machine, self.messages, self.approach = machine, messages, approach
+        self.passed = self.lost = False
+
+
+def put(files):
+    """A command that writes `files` to /work."""
+    parts = ["mkdir -p /work"]
+    for name, data in files.items():
+        parts.append(f"echo {base64.b64encode(data).decode()} | base64 -d > /work/{name}")
+    return " && ".join(parts)
+
+
+def show(e):
+    end = "stopped: out of time" if e["late"] else f"exit {e['code']}"
+    return f"{e['output'][-SHOWN:]}\n[{end}]"
+
+
+def user(messages, text):
+    """Adds `text` for the model, which wants the user and itself to take turns."""
+    if messages and messages[-1]["role"] == "user":
+        last = messages[-1]
+        return messages[:-1] + [{"role": "user", "content": last["content"] + [{"type": "text", "text": text}]}]
+    return messages + [{"role": "user", "content": [{"type": "text", "text": text}]}]
+
+
+class Repair:
+    def __init__(self, rack, model, tests, check, tell):
+        self.rack, self.model, self.tests, self.check, self.tell = rack, model, tests, check, tell
+
+    def judge(self, attempts):
+        """Puts the tests back and runs them. Gives what they printed."""
+        ended = self.rack.order("run", [a.machine for a in attempts], [f"{put(self.tests)} && cd /work && {self.check}"] * len(attempts))["ended"]
+        for a, e in zip(attempts, ended):
+            a.lost = bool(e["error"])
+            a.passed = not a.lost and e["code"] == 0 and not e["late"]
+        return ended
+
+    def step(self, attempts):
+        """One command in each machine, all at once, then the tests."""
+        with concurrent.futures.ThreadPoolExecutor(20) as pool:
+            replies = list(pool.map(lambda a: self.model.reply(a.messages, True), attempts))
+        calls = []
+        for a, reply in zip(attempts, replies):
+            a.messages = a.messages + [{"role": "assistant", "content": reply or [{"type": "text", "text": "(nothing)"}]}]
+            uses = [c for c in reply if c["type"] == "tool_use"]
+            if uses:
+                calls.append((a, uses))
+            else:
+                a.messages = user(a.messages, "The tests still fail. Go on with the run tool.")
+        if not calls:
+            return
+        ended = self.rack.order("run", [a.machine for a, _ in calls], [str(u[0]["input"].get("command", "")) for _, u in calls])["ended"]
+        alive = []
+        for (a, uses), e in zip(calls, ended):
+            a.lost = bool(e["error"])
+            self.tell("command", machine=a.machine, command=uses[0]["input"].get("command", ""), code=e["code"], late=e["late"], output=e["output"][-SHOWN:], lost=a.lost)
+            if not a.lost:
+                alive.append((a, uses, e))
+        if not alive:
+            return
+        for (a, uses, e), t in zip(alive, self.judge([a for a, _, _ in alive])):
+            self.tell("tests", machine=a.machine, passed=a.passed, lost=a.lost)
+            results = [{"type": "tool_result", "tool_use_id": u["id"], "content": "Not run: use one command each time."} for u in uses]
+            results[0]["content"] = f"{show(e)}\n\nTests:\n{show(t)}"
+            a.messages = a.messages + [{"role": "user", "content": results}]
+
+    def approaches(self, lead, copies):
+        ask = (f"You have not fixed it yet. The machine is about to be copied {copies} times, and each copy tries a different approach. "
+               f"Reply only with a JSON list of {copies} short strings, each a clearly different approach.")
+        text = "".join(c.get("text", "") for c in self.model.reply(user(lead.messages, ask), False))
+        try:
+            found = json.loads(text[text.index("["):text.rindex("]") + 1])
+        except ValueError:
+            found = []
+        found = [str(f) for f in found][:copies] if isinstance(found, list) else []
+        return found + ["Look at the problem afresh and choose your own approach."] * (copies - len(found))
+
+    def go(self, task, alone, copies, steps):
+        """Gives the attempt that worked, or None."""
+        lead = Attempt(self.rack.first, [])
+        first = self.judge([lead])[0]
+        if lead.passed or lead.lost:
+            raise RuntimeError("the tests have to fail at the start, and leave the machine running")
+        lead.messages = user([], f"{task}\n\nTests:\n{show(first)}")
+        for _ in range(alone):
+            self.step([lead])
+            if lead.passed:
+                return lead
+            if lead.lost:
+                raise RuntimeError("the machine went down before it was forked")
+        if copies == 0:
+            return None
+        plans = self.approaches(lead, copies)
+        machines = self.rack.order("fork", [lead.machine], count=copies)["machines"]
+        attempts = [Attempt(m, user(lead.messages, f"You are now in copy {i + 1} of {copies}. Take this approach: {p}"), p)
+                    for i, (m, p) in enumerate(zip(machines, plans))]
+        for a in attempts:
+            self.tell("fork", source=lead.machine, machine=a.machine, approach=a.approach)
+        for _ in range(steps):
+            self.step(attempts)
+            won = [a for a in attempts if a.passed]
+            if won:
+                self.rack.order("stop", [a.machine for a in attempts if a is not won[0] and not a.lost])
+                return won[0]
+            attempts = [a for a in attempts if not a.lost]
+            if not attempts:
+                break
+        return None
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--task", required=True, type=pathlib.Path, help="directory with TASK.md, the program and test_*.py")
+    p.add_argument("--model", required=True, help="Anthropic model")
+    p.add_argument("--linux", default="build/linux")
+    p.add_argument("--kernel", default="build/shell/vmlinux")
+    p.add_argument("--initrd", default="build/shell/initrd")
+    p.add_argument("--alone", type=int, default=4, help="commands before the machine is forked")
+    p.add_argument("--copies", type=int, default=20)
+    p.add_argument("--steps", type=int, default=6, help="commands in each copy")
+    o = p.parse_args()
+    key = os.environ.get("ANTHROPIC_API_KEY") or sys.exit("set ANTHROPIC_API_KEY")
+    sys.exit(repair(o, Anthropic(key, o.model)))
+
+
+def repair(o, model):
+    files = {f.name: f.read_bytes() for f in sorted(o.task.iterdir()) if f.is_file() and f.name != "TASK.md"}
+    tests = {n: d for n, d in files.items() if n.startswith("test_")}
+    check = " && ".join(f"python3 {n}" for n in tests) or sys.exit("the task has no test_*.py")
+
+    def tell(what, **more):
+        print(json.dumps({"event": what, **more}), flush=True)
+
+    rack = Rack(o.linux, o.kernel, o.initrd)
+    try:
+        if rack.order("run", [rack.first], [put(files)])["ended"][0]["code"] != 0:
+            raise RuntimeError("the program could not be copied into the machine")
+        won = Repair(rack, model, tests, check, tell).go((o.task / "TASK.md").read_text(), o.alone, o.copies, o.steps)
+        if won is None:
+            tell("end", winner=None)
+            return 1
+        shown = rack.order("run", [won.machine], [f"cd /work && cat {' '.join(n for n in files if n not in tests)}"])["ended"][0]
+        tell("end", winner=won.machine, approach=won.approach, program=shown["output"])
+        return 0
+    finally:
+        rack.close()
+
+
+if __name__ == "__main__":
+    main()
