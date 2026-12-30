@@ -45,6 +45,10 @@ def main():
     assert rack.run(again, ["cat f"] * 2) == [(0, f"start\n{copies[2]}\n", "")] * 2
     assert rack.run([rack.first], ["cat f"]) == [(0, "start\n", "")]
 
+    # A command that is too long is not run, and its machine goes on.
+    assert rack.run([again[0]], ["#" * 70000]) == [(126, "the command is longer than 64 kB", "")]
+    assert rack.run([again[0]], ["cat f"]) == [(0, f"start\n{copies[2]}\n", "")]
+
     for bad in (("run", [again[0]] * 2, ["true"] * 2), ("run", [again[0]], []), ("dance", [])):
         assert rack.order(*bad)["error"], bad
     rack.p.stdin.close()

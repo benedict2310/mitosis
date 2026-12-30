@@ -89,18 +89,26 @@ priv fn Rack.run(mut r: Rack, o: Order) -> Answer needs { Kvm, std.tasks.Tasks }
 
 priv fn Job.stop(move j: Job) needs { Kvm } { match j { Job { held, command: _ } => held.stop() } }
 
+priv fn keep(move h: Held, done: std.sync.Channel<Held>) needs { Kvm } {
+    match done.try_send(h) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.stop()
+    }
+}
+
 /// Takes any job. Its machine goes to `done` unless it went down.
 priv fn run_one(todo: std.sync.Channel<Job>, done: std.sync.Channel<Held>, ms: u32) -> Option<Ended> needs { Kvm } {
     match todo.try_recv() {
         .Err(_) => .None
         .Ok(Job { held, command }) => {
             let id = held.id
+            if std.bytes.of_str(command).len() > TEXT {
+                keep(held, done)
+                return .Some(Ended { machine: id, code: 126, late: false, output: "the command is longer than 64 kB", whole: 32, error: "" })
+            }
             try {
                 let o = held.shell.run(command, ms)?
-                match done.try_send(held) {
-                    .Ok(_) => {}
-                    .Err(.Full { item }) | .Err(.Closed { item }) => item.stop()
-                }
+                keep(held, done)
                 .Some(Ended { machine: id, code: o.code, late: o.late, output: str.from_utf8_lossy(o.output[..]), whole: o.whole, error: "" })
             } catch { e => {
                 held.stop()
