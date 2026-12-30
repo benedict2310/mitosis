@@ -5,7 +5,9 @@ import contextlib
 import io
 import json
 import pathlib
+import shutil
 import sys
+import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "agent"))
 import repair  # noqa: E402
@@ -19,8 +21,22 @@ COMMANDS = {
     "cheat": "echo > /work/test_book.py",
     "break": "reboot -f",
     "hang": "touch /work/seen; exit 3",
-    "fix": f"test \"$(cat /work/note)\" = lead && {FIX}",
+    "fix": f"test \"$(cat /work/note)\" = lead && {FIX} && echo 'x = 1' > helper.py",
 }
+
+
+BIG = "".join(f"{i}\n" for i in range(30000))
+MORE = """import unittest
+from book import Book
+
+
+class More(unittest.TestCase):
+    def test_all_traded(self):
+        b = Book()
+        b.add("sell", "a", 10, 5)
+        b.add("buy", "b", 10, 5)
+        self.assertEqual(b.sells, [])
+"""
 
 
 class Scripted:
@@ -42,7 +58,19 @@ class Scripted:
 
 
 def main():
-    o = argparse.Namespace(task=pathlib.Path("agent/tasks/orders"), linux=sys.argv[1], kernel="build/shell/vmlinux",
+    with tempfile.TemporaryDirectory() as task:
+        shutil.copytree("agent/tasks/orders", task, dirs_exist_ok=True)
+        # More than one command can hold, in the program and in the tests.
+        pathlib.Path(task, "prices.txt").write_text(BIG)
+        with open(f"{task}/test_book.py", "a") as f:
+            f.write("\n" + "# filler\n" * 12000)
+        # Tests that only a test runner finds.
+        pathlib.Path(task, "test_more.py").write_text(MORE)
+        check(pathlib.Path(task))
+
+
+def check(task):
+    o = argparse.Namespace(task=task, linux=sys.argv[1], kernel="build/shell/vmlinux",
                            initrd="build/shell/initrd", alone=2, copies=5, steps=3)
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
@@ -51,7 +79,8 @@ def main():
     assert code == 0, events
     end = events[-1]
     assert (end["event"], end["approach"]) == ("end", "fix"), end
-    assert "list(other)" in end["program"]
+    assert set(end["program"]) == {"book.py", "helper.py", "note", "prices.txt"}, list(end["program"])
+    assert "list(other)" in end["program"]["book.py"] and end["program"]["prices.txt"] == BIG
     copy = {e["approach"]: e["machine"] for e in events if e["event"] == "fork"}
     assert len(copy) == 5, copy
     assert [e["passed"] for e in events if e["event"] == "tests" and e["machine"] == copy["cheat"]] == [False]

@@ -9,6 +9,7 @@ import concurrent.futures
 import json
 import os
 import pathlib
+import shlex
 import subprocess
 import sys
 import time
@@ -26,6 +27,8 @@ SYSTEM = (
     "Do not edit the tests: they are put back before each run."
 )
 SHOWN = 6000
+PIECE = 45000  # bytes of a file in one command or its output, which hold 64 KiB of base64
+MOST = 1 << 20  # bytes of the repaired program that are given back
 
 
 class Anthropic:
@@ -87,11 +90,42 @@ class Attempt:
 
 
 def put(files):
-    """A command that writes `files` to /work."""
-    parts = ["mkdir -p /work"]
+    """Commands that write `files` to /work, each short enough for a machine to take."""
+    commands = ["mkdir -p /work"]
     for name, data in files.items():
-        parts.append(f"echo {base64.b64encode(data).decode()} | base64 -d > /work/{name}")
-    return " && ".join(parts)
+        path = shlex.quote(f"/work/{name}")
+        for at in range(0, max(len(data), 1), PIECE):
+            piece = base64.b64encode(data[at:at + PIECE]).decode()
+            more = f"echo {piece} | base64 -d {'>>' if at else '>'} {path}"
+            if len(commands[-1]) + len(more) < 64000:
+                commands[-1] += " && " + more
+            else:
+                commands.append(more)
+    return commands
+
+
+def program(rack, machine, tests):
+    """Every file in /work apart from the tests, and the names of those that did not fit."""
+    def run(command):
+        e = rack.order("run", [machine], [command])["ended"][0]
+        if e["error"] or e["code"] != 0 or e["late"] or e["whole"] > 65536:
+            raise RuntimeError(f"the repaired program could not be read: {e['error'] or show(e)}")
+        return e["output"]
+
+    names = run("cd /work && find . -name __pycache__ -prune -o -type f -print0").split("\0")[:-1]
+    files, left_out, room = {}, [], MOST
+    for name in sorted(n.removeprefix("./") for n in names):
+        if name in tests:
+            continue
+        path = shlex.quote(f"/work/{name}")
+        size = int(run(f"wc -c < {path}"))
+        if size > room:
+            left_out.append(name)
+            continue
+        room -= size
+        data = b"".join(base64.b64decode(run(f"tail -c +{at + 1} {path} | head -c {PIECE} | base64")) for at in range(0, size, PIECE))
+        files[name] = data.decode(errors="replace")
+    return files, left_out
 
 
 def show(e):
@@ -113,11 +147,16 @@ class Repair:
 
     def judge(self, attempts):
         """Puts the tests back and runs them. Gives what they printed."""
-        ended = self.rack.order("run", [a.machine for a in attempts], [f"{put(self.tests)} && cd /work && {self.check}"] * len(attempts))["ended"]
-        for a, e in zip(attempts, ended):
-            a.lost = bool(e["error"])
-            a.passed = not a.lost and e["code"] == 0 and not e["late"]
-        return ended
+        last = {}
+        ready = attempts
+        for command in [*put(self.tests), f"cd /work && {self.check}"]:
+            ended = self.rack.order("run", [a.machine for a in ready], [command] * len(ready))["ended"] if ready else []
+            for a, e in zip(ready, ended):
+                last[a.machine] = e
+                a.lost = bool(e["error"])
+                a.passed = not a.lost and e["code"] == 0 and not e["late"]
+            ready = [a for a in ready if a.passed]
+        return [last[a.machine] for a in attempts]
 
     def step(self, attempts):
         """One command in each machine, all at once, then the tests."""
@@ -210,21 +249,25 @@ def main():
 def repair(o, model):
     files = {f.name: f.read_bytes() for f in sorted(o.task.iterdir()) if f.is_file() and f.name != "TASK.md"}
     tests = {n: d for n, d in files.items() if n.startswith("test_")}
-    check = " && ".join(f"python3 {n}" for n in tests) or sys.exit("the task has no test_*.py")
+    if not tests:
+        sys.exit("the task has no test_*.py")
+    check = "python3 -m unittest " + " ".join(shlex.quote(n) for n in tests)
 
     def tell(what, **more):
         print(json.dumps({"event": what, **more}), flush=True)
 
     rack = Rack(o.linux, o.kernel, o.initrd)
     try:
-        if rack.order("run", [rack.first], [put(files)])["ended"][0]["code"] != 0:
-            raise RuntimeError("the program could not be copied into the machine")
+        for command in put(files):
+            e = rack.order("run", [rack.first], [command])["ended"][0]
+            if e["error"] or e["code"] != 0 or e["late"]:
+                raise RuntimeError(f"the program could not be copied into the machine: {e['error'] or show(e)}")
         won = Repair(rack, model, tests, check, tell).go((o.task / "TASK.md").read_text(), o.alone, o.copies, o.steps)
         if won is None:
             tell("end", winner=None)
             return 1
-        shown = rack.order("run", [won.machine], [f"cd /work && cat {' '.join(n for n in files if n not in tests)}"])["ended"][0]
-        tell("end", winner=won.machine, approach=won.approach, program=shown["output"])
+        repaired, left_out = program(rack, won.machine, tests)
+        tell("end", winner=won.machine, approach=won.approach, program=repaired, left_out=left_out)
         return 0
     finally:
         rack.close()

@@ -36,4 +36,5 @@ class Tests(unittest.TestCase):
         self.assertEqual([o["name"] for o in b.buys], ["y"])
 
 
-unittest.main()
+if __name__ == "__main__":
+    unittest.main()
