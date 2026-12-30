@@ -1,0 +1,104 @@
+namespace linux
+
+/// The longest command, and how much of an output is kept.
+pub const TEXT: u64 = 16 * PAGE
+
+priv const SHELL_MAGIC: u32 = 0x4c4c4853
+/// What the guest may take beyond a command's own limit, to boot or to end it.
+priv const GRACE_MS: u32 = 10000
+
+/// How a command ended. `output` holds the last `TEXT` bytes of the `whole` that it printed.
+pub struct Outcome { pub code: i32, pub late: bool, pub output: Vec<u8>, pub whole: u32 }
+
+pub fn Outcome.ok(o: Outcome) -> bool { o.code == 0 && !o.late }
+
+/// A Linux machine that waits for a shell command. `guest/shell/init.c` is the other side of `desk`.
+pub linear struct Shell { priv m: Machine, priv desk: u64 }
+
+/// A shell machine frozen between two commands. Programs left running in the background go on in each fork.
+pub linear struct FrozenShell { priv c: Checkpoint, priv desk: u64 }
+
+/// Boots until the machine waits for its first command. `log` receives what Linux prints.
+pub fn Shell.boot(kernel: [u8], initrd: [u8], mut log: Vec<u8>) -> Shell needs { Kvm } fails { MachineError } {
+    let m = Machine.boot(kernel, initrd)?
+    let desk = 0u64
+    try {
+        m.limit(GRACE_MS)
+        while true {
+            let s = m.run()?
+            if s.port == SERIAL_PORT { log.push((s.value & 255).to_u8()) }
+            if s.port == DESK_PORT { desk = s.value.to_u64() * PAGE }
+            if s.port == FRAME_PORT { break }
+        }
+        let b: [u8; 4] = [0; 4]
+        m.read(desk, mut b)?
+        if std.bytes.load_u32_le(b, 0) != SHELL_MAGIC { fail .BadImage }
+    } catch { e => { m.stop(); fail e } }
+    Shell { m, desk }
+}
+
+/// The numbers of the guest pages that hold its text.
+priv fn Shell.pages(s: Shell) -> [u8; 128] needs { Kvm } fails { MachineError } {
+    let pages: [u8; 128] = [0; 128]
+    s.m.read(s.desk + 32, mut pages)?
+    // A command runs as root and could have changed them.
+    for i in 0..16u64 { if std.bytes.load_u64_le(pages, i * 8) >= MEMORY / PAGE { fail .BadAddress } }
+    pages
+}
+
+/// Runs `command` with `sh` in `/work`, for up to `ms`.
+pub fn Shell.run(mut s: Shell, command: str, ms: u32) -> Outcome needs { Kvm } fails { MachineError } {
+    let bytes = std.bytes.of_str(command)
+    if bytes.len() > TEXT { fail .BadAddress }
+    let pages = s.pages()?
+    let at = 0u64
+    while at < bytes.len() {
+        let to = std.num.min(at + PAGE, bytes.len())
+        s.m.write(std.bytes.load_u64_le(pages, at / PAGE * 8) * PAGE, bytes[at..to])?
+        at = to
+    }
+    s.m.put_u32(s.desk + 4, bytes.len().to_u32())?
+    s.m.put_u32(s.desk + 8, ms)?
+    s.m.limit(ms + GRACE_MS)
+    while s.m.run()?.port != FRAME_PORT {}
+
+    let b: [u8; 32] = [0; 32]
+    s.m.read(s.desk, mut b)?
+    let len = std.bytes.load_u32_le(b, 4).to_u64()
+    if len > TEXT { fail .BadImage }
+    let output: Vec<u8> = Vec.filled(len, 0)
+    at = 0
+    while at < len {
+        let to = std.num.min(at + PAGE, len)
+        s.m.read(std.bytes.load_u64_le(pages, at / PAGE * 8) * PAGE, mut output[at..to])?
+        at = to
+    }
+    Outcome { code: std.bytes.load_i32_le(b, 12), late: std.bytes.load_u32_le(b, 16) != 0, output, whole: std.bytes.load_u32_le(b, 20) }
+}
+
+pub fn Shell.freeze(mut s: Shell) -> FrozenShell needs { Kvm } fails { MachineError } {
+    FrozenShell { c: s.m.freeze()?, desk: s.desk }
+}
+
+pub fn Shell.stop(move s: Shell) needs { Kvm } { match s { Shell { m, desk: _ } => m.stop() } }
+
+pub fn FrozenShell.fork(f: FrozenShell) -> Shell needs { Kvm } fails { MachineError } {
+    Shell { m: f.c.fork()?, desk: f.desk }
+}
+
+pub fn FrozenShell.close(move f: FrozenShell) needs { Kvm } { match f { FrozenShell { c, desk: _ } => c.close() } }
+
+/// Runs each command in its own copy of the machine, all from the same moment. A command that takes
+/// its machine down, such as `reboot`, fails alone.
+pub fn FrozenShell.each(f: FrozenShell, commands: Vec<str>, ms: u32) -> Vec<std.Result<Outcome, MachineError>> needs { Kvm, std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(commands[..], 1, { c: str => f.alone(c, ms) })
+}
+
+priv fn FrozenShell.alone(f: FrozenShell, command: str, ms: u32) -> std.Result<Outcome, MachineError> needs { Kvm } {
+    try {
+        let s = f.fork()?
+        let o = try { s.run(command, ms)? } catch { e => { s.stop(); fail e } }
+        s.stop()
+        .Ok(o)
+    } catch { e => .Err(e) }
+}

@@ -13,6 +13,14 @@ priv enum Cli {
         @cli.Command(value_name: "ADDRS", help: "nodes that play the futures of --listen, such as 10.0.0.1:7170,10.0.0.2:7170") nodes: Option<str>,
         @cli.Command(value_name: "FILE", help: "secret shared with those nodes") token_file: Option<str>,
     },
+    @cli.Command(help: "Set up a Linux machine, then fork it and run a different command in each copy")
+    Try {
+        @cli.Command(help: "uncompressed x86-64 Linux kernel") kernel: str,
+        @cli.Command(help: "root file system with a shell, from scripts/build_shell.sh") initrd: str,
+        @cli.Command(value_name: "FILE", help: "shell script to run before the fork") setup: str,
+        @cli.Command(value_name: "FILE", help: "commands to try, one on each line") each: str,
+        @cli.Command(default: "30", value_name: "S", help: "seconds that each command may take") seconds: u32,
+    },
     @cli.Command(help: "Play futures for a game on another computer")
     Node {
         @cli.Command(value_name: "ADDR", help: "address to listen on") listen: str,
@@ -81,11 +89,62 @@ priv fn run(a: Args) -> u8
     if same && moved { 0 } else { 2 }
 }
 
+priv fn show(o: Outcome) -> str {
+    let how = if o.late { "took too long" } else { "exit ${o.code}" }
+    "$how: ${str.from_utf8_lossy(o.output[..]).trim_end()}"
+}
+
+priv struct Trial { kernel: str, initrd: str, setup: str, each: str, seconds: u32 }
+
+/// Runs a script and prints how it ended. False if it failed, or hung or shut down its machine.
+priv fn script_ok(name: str, mut s: Shell, script: str, ms: u32) -> bool
+    needs { Kvm, std.sys.Stdio } fails { MachineError, std.sys.IoError }
+{
+    let o = try { s.run(script, ms)? } catch { e => {
+        if !e.by_guest() { fail e }
+        say("$name: ${e.text()}")?
+        return false
+    } }
+    say("$name: ${show(o)}")?
+    o.ok()
+}
+
+/// Runs a script in a new machine, then each command in its own copy of it.
+priv fn try_each(t: Trial) -> u8
+    needs { Kvm, std.sys.Host, std.tasks.Tasks } fails { MachineError, std.Malformed, std.sys.IoError }
+{
+    if t.seconds == 0 || t.seconds > 3600 { return complain("--seconds has to be from 1 to 3600") }
+    let script = std.sys.Fs.read_text(t.setup)?
+    let commands: Vec<str> = []
+    for line in std.sys.Fs.read_text(t.each)?.lines() { if !line.trim().is_empty() { commands.push(line.clone()) } }
+    let log: Vec<u8> = []
+    let start = std.sys.Clock.now()
+    let s = Shell.boot(std.sys.Fs.read(t.kernel)?[..], std.sys.Fs.read(t.initrd)?[..], mut log)?
+    defer { s.stop() }
+    say("booted Linux in ${since(start)} ms")?
+    if !script_ok("setup", mut s, script, t.seconds * 1000)? { return 1 }
+    start = std.sys.Clock.now()
+    let moment = s.freeze()?
+    defer { moment.close() }
+    let ends = moment.each(commands, t.seconds * 1000)
+    let took = since(start)
+    let worked = 0u32
+    let all_ran = true
+    for i in 0..ends.len() {
+        match ends[i] {
+            .Ok(o) => { if o.ok() { worked += 1 }; say("$i ${show(o)}")? }
+            .Err(e) => { if !e.by_guest() { all_ran = false }; say("$i ${e.text()}")? }
+        }
+    }
+    say("$worked of ${ends.len()} commands worked, in $took ms")?
+    if !all_ran { 2 } else if worked == 0 { 1 } else { 0 }
+}
+
 priv fn complain(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("linux: $message"); 2 }
 
 priv fn start(c: Cli) -> u8
     needs { Kvm, std.os.Libc, std.sys.Host, std.sys.Random, std.tasks.Tasks }
-    fails { MachineError, std.os.Errno, std.sys.IoError, BadListen, link.WireError }
+    fails { MachineError, std.Malformed, std.os.Errno, std.sys.IoError, BadListen, link.WireError }
 {
     open_kvm()?
     match c {
@@ -95,6 +154,8 @@ priv fn start(c: Cli) -> u8
             if nodes is .Some(list) { for one in list.split(",") { crew.push(one.clone()) } }
             serve_doom(at, std.sys.Fs.read(kernel)?, std.sys.Fs.read(initrd)?, link.read_key(.Peer, token_file)?, crew)?
         }
+        .Try { kernel, initrd, setup, each, seconds } =>
+            try_each(Trial { kernel: kernel.clone(), initrd: initrd.clone(), setup: setup.clone(), each: each.clone(), seconds })?
         .Node { listen, token_file } => { serve_node(listen, token_file)?; 0 }
     }
 }
@@ -106,6 +167,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             std.sys.IoError { kind, path } => complain("$kind $path")
             std.os.Errno { code } => complain("system error $code")
             BadListen { why } => complain(why)
+            std.Malformed { .. } => complain("a script is not valid text")
             link.WireError.Refused { why } | link.WireError.Unreachable { why } => complain(why)
             link.WireError.Malformed | link.WireError.Unauthenticated => complain("a node could not be understood")
             e => complain(e.text())

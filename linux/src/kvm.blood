@@ -37,6 +37,9 @@ pub fn MachineError.text(e: MachineError) -> str {
     }
 }
 
+/// Whether what runs in the machine can cause this. Anything else is a failure of this computer.
+pub fn MachineError.by_guest(e: MachineError) -> bool { match e { .ShutDown | .TimedOut => true, _ => false } }
+
 /// One running Linux machine. `stop` frees it.
 pub linear struct Machine { priv vm: u64 }
 

@@ -16,9 +16,9 @@ pub const RATE: u32 = 35
 pub const SCREEN: u64 = 64000
 pub const PICTURE: u64 = SCREEN + 768
 
-priv const DESK_PORT: u32 = 0x510
-priv const FRAME_PORT: u32 = 0x514
-priv const SERIAL_PORT: u32 = 0x3f8
+const DESK_PORT: u32 = 0x510
+const FRAME_PORT: u32 = 0x514
+const SERIAL_PORT: u32 = 0x3f8
 priv const MAGIC: u32 = 0x4d4f4f44
 priv const PICTURE_PAGES: u64 = 16
 /// Far longer than any frame or the boot takes.
