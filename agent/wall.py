@@ -3,6 +3,7 @@
 import argparse
 import http.server
 import pathlib
+import secrets
 import time
 import urllib.parse
 
@@ -12,17 +13,17 @@ MOST = 1 << 20  # bytes of the run in one answer
 
 class Wall(http.server.BaseHTTPRequestHandler):
     run: pathlib.Path
-    names: set[str]
+    # Part of every address. Without it, other accounts on this computer and other sites in the browser could read the run.
+    key: str
 
     def do_GET(self):
         url = urllib.parse.urlsplit(self.path)
-        # Another site could give its own name this address, to read the run in the user's browser.
-        name = self.headers.get("Host", "").rsplit(":", 1)[0].lower()
-        if name not in self.names:
-            self.answer(403, "text/plain", b"this name is not allowed: see --name\n")
-        elif url.path == "/":
+        key, _, page = url.path[1:].partition("/")
+        if not secrets.compare_digest(key.encode(), self.key.encode()):
+            self.answer(403, "text/plain", b"open the whole link that wall.py printed\n")
+        elif page == "":
             self.answer(200, "text/html; charset=utf-8", PAGE.read_bytes())
-        elif url.path == "/run":
+        elif page == "run":
             at = urllib.parse.parse_qs(url.query).get("from", ["0"])[0]
             if at.isdecimal() and len(at) < 16:
                 self.answer(200, "application/x-ndjson", self.lines(int(at)))
@@ -70,12 +71,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("run", type=pathlib.Path, help="file with what agent/repair.py printed. It may still grow, or not be there yet")
     p.add_argument("--port", type=int, default=7080)
-    p.add_argument("--name", action="append", default=[], help="another host name that the wall is reached under, such as a proxy's")
     o = p.parse_args()
     Wall.run = o.run
-    Wall.names = {"127.0.0.1", "localhost", *(n.lower() for n in o.name)}
+    Wall.key = secrets.token_urlsafe(16)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", o.port), Wall)
-    print(f"http://127.0.0.1:{server.server_port}/ shows the run, and /?replay=10 plays it again at 10 times the speed", flush=True)
+    print(f"http://127.0.0.1:{server.server_port}/{Wall.key}/ shows the run. With ?replay=10 at the end, it plays again at 10 times the speed", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

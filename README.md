@@ -158,7 +158,7 @@ ANTHROPIC_API_KEY=... ./agent/repair.py --task agent/tasks/orders --model MODEL
 
 An AI works on a broken program in one Linux machine. If its tests still fail after 4 commands (`--alone`), the machine is forked 20 times (`--copies`) and the AI tries a different approach in each copy, for up to 6 commands (`--steps`). The tests are put back and run after every command. The first copy to pass them wins if its files also pass in a clean machine that the AI never touched, because the AI could have changed Python in its own. So a repair cannot depend on a running program or on files outside `/work`. The program and its tests share one process, so a program written to cheat could still pass: read the repair before using it. The other copies stop. The winner's files are saved to `build/repaired.tar.gz` (`--save`). Each event is printed as a line of JSON. The AI runs outside the machines, which have no network and never see the key.
 
-To watch the attempts in a browser, keep the events in a file and give it to the wall. The wall only reads the file, so it can be started before, during or after the run. A click on a machine shows all it did. `/?replay=10` plays the run again at 10 times the speed.
+To watch the attempts in a browser, keep the events in a file and give it to the wall. The wall only reads the file, so it can be started before, during or after the run. A click on a machine shows all it did. With `?replay=10` at the end of the link, the run plays again at 10 times the speed. The link has a secret in it, made anew at each start: whoever has it can read the run.
 
 ```sh
 python3 agent/repair.py --task agent/tasks/logs --model claude-sonnet-5-6 > build/run.jsonl &
