@@ -97,6 +97,19 @@ priv fn show(o: Outcome) -> str {
 
 priv struct Trial { kernel: str, initrd: str, setup: str, each: str, then: Option<str>, seconds: u32 }
 
+/// Runs a script and prints how it ended. False if it failed, or hung or shut down its machine.
+priv fn script_ok(name: str, mut s: Shell, script: str, ms: u32) -> bool
+    needs { Kvm, std.sys.Stdio } fails { MachineError, std.sys.IoError }
+{
+    let o = try { s.run(script, ms)? } catch { e => {
+        if !e.by_guest() { fail e }
+        say("$name: ${e.text()}")?
+        return false
+    } }
+    say("$name: ${show(o)}")?
+    o.ok()
+}
+
 /// Runs a script in a new machine, then each command in its own copy of it.
 priv fn try_each(t: Trial) -> u8
     needs { Kvm, std.sys.Host, std.tasks.Tasks } fails { MachineError, std.Malformed, std.sys.IoError }
@@ -110,9 +123,7 @@ priv fn try_each(t: Trial) -> u8
     let s = Shell.boot(std.sys.Fs.read(t.kernel)?[..], std.sys.Fs.read(t.initrd)?[..], mut log)?
     defer { s.stop() }
     say("booted Linux in ${since(start)} ms")?
-    let ready = s.run(script, t.seconds * 1000)?
-    say("setup: ${show(ready)}")?
-    if !ready.ok() { return 1 }
+    if !script_ok("setup", mut s, script, t.seconds * 1000)? { return 1 }
     start = std.sys.Clock.now()
     let moment = s.freeze()?
     defer { moment.close() }
@@ -123,14 +134,8 @@ priv fn try_each(t: Trial) -> u8
     defer { chosen.stop() }
     let all_ran = report(ends, took)?
     let .Some(then) = t.then else { return if all_ran { 0 } else { 2 } }
-    let script = std.sys.Fs.read_text(then)?
-    let after = try { chosen.shell.run(script, t.seconds * 1000)? } catch { e => {
-        if !e.by_guest() { fail e }
-        say("went on in ${chosen.number}: ${e.text()}")?
-        return if all_ran { 1 } else { 2 }
-    } }
-    say("went on in ${chosen.number}: ${show(after)}")?
-    if !all_ran { 2 } else if after.ok() { 0 } else { 1 }
+    let ok = script_ok("went on in ${chosen.number}", mut chosen.shell, std.sys.Fs.read_text(then)?, t.seconds * 1000)?
+    if !all_ran { 2 } else if ok { 0 } else { 1 }
 }
 
 /// Prints how each command ended. False if this computer kept one from running.
