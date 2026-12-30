@@ -85,9 +85,22 @@ pub fn Machine.run(mut m: Machine) -> Signal needs { Kvm } fails { MachineError 
     }
 }
 
-pub fn Machine.freeze(mut m: Machine) -> Checkpoint needs { Kvm } fails { MachineError } {
+/// The state of its processor and devices, with the time on its clocks.
+pub fn Machine.state(mut m: Machine) -> Vec<u8> needs { Kvm } fails { MachineError } {
     let state: Vec<u8> = Vec.filled(Kvm.state_size(), 0)
     if Kvm.save(m.vm, mut state[..]) == 0 { fail .Refused }
+    state
+}
+
+/// Puts back what [[Machine.state]] gave.
+pub fn Machine.set_state(mut m: Machine, state: [u8]) needs { Kvm } fails { MachineError } {
+    if Kvm.load(m.vm, state) == 0 { fail .Refused }
+}
+
+pub fn Checkpoint.state(c: Checkpoint) -> Vec<u8> { c.state.clone() }
+
+pub fn Machine.freeze(mut m: Machine) -> Checkpoint needs { Kvm } fails { MachineError } {
+    let state = m.state()?
     let fd = Kvm.freeze(m.vm)
     if fd < 0 { fail .NoMemory }
     Checkpoint { fd, state }
