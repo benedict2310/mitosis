@@ -118,14 +118,15 @@ priv fn try_each(t: Trial) -> u8
     let ends = moment.each(commands, t.seconds * 1000)
     let took = since(start)
     let worked = 0u32
+    let all_ran = true
     for i in 0..ends.len() {
         match ends[i] {
             .Ok(o) => { if o.ok() { worked += 1 }; say("$i ${show(o)}")? }
-            .Err(e) => say("$i ${e.text()}")?
+            .Err(e) => { if !e.by_guest() { all_ran = false }; say("$i ${e.text()}")? }
         }
     }
     say("$worked of ${ends.len()} commands worked, in $took ms")?
-    if worked == 0 { 1 } else { 0 }
+    if !all_ran { 2 } else if worked == 0 { 1 } else { 0 }
 }
 
 priv fn complain(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("linux: $message"); 2 }

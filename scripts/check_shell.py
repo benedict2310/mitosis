@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Forks a Linux machine with a running server, and checks what a different command does in each copy."""
 import re
+import resource
 import subprocess
 import sys
 import tempfile
@@ -47,14 +48,15 @@ COPIES = [
 ]
 
 
-def run(linux, setup, commands):
+def run(linux, setup, commands, files=None):
     with tempfile.TemporaryDirectory() as made:
         Path(made, "setup").write_text(setup)
         Path(made, "each").write_text("\n".join(commands) + "\n")
         return subprocess.run(
             [linux, "try", "--kernel", "build/shell/vmlinux", "--initrd", "build/shell/initrd",
              "--setup", f"{made}/setup", "--each", f"{made}/each", "--seconds", "20"],
-            capture_output=True, text=True, timeout=180)
+            capture_output=True, text=True, timeout=180,
+            preexec_fn=files and (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (files, files))))
 
 
 def main():
@@ -76,6 +78,9 @@ def main():
     if run(linux, "exit 4", ["true"]).returncode != 1 or run(linux, "true", ["false"]).returncode != 1:
         bad = True
         print("a failed setup, or no command that worked, has to exit with 1")
+    if run(linux, "true", ["false", "true"], files=8).returncode != 2:
+        bad = True
+        print("copies that could not start have to exit with 2")
     if bad:
         sys.exit(f"exit {done.returncode}\n{done.stdout[-1500:]}\n{done.stderr[-1500:]}")
     print("each copy went on from the same moment, and none disturbed another")
