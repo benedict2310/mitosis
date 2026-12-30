@@ -142,6 +142,8 @@ int main(void) {
     mount("sysfs", "/sys", "sysfs", 0, 0);
     mount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777");
     mkdir("/work", 0755);
+    /* The root file system can only grow to half of the memory, and is full from the start. */
+    if (mount("tmpfs", "/work", "tmpfs", 0, "mode=0755") != 0) return 1;
     if (chdir("/work") != 0) return 1;
     setenv("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", 1);
     setenv("HOME", "/root", 1);
