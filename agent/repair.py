@@ -12,6 +12,7 @@ import pathlib
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -142,7 +143,7 @@ def checker(tests):
     """A command that runs `tests` in /work. It loads unittest first and ignores compiled files there, so that only
     the program itself can change what the tests do."""
     code = 'import sys, unittest; sys.path.insert(0, ""); unittest.main(None)'
-    return f"cd /work && python3 -P -X pycache_prefix=/tmp/compiled -c {shlex.quote(code)} " + " ".join(shlex.quote(n) for n in tests)
+    return f"cd /work && python3 -P -X pycache_prefix=/tmp/compiled -c {shlex.quote(code)} " + " ".join(shlex.quote(n) for n in tests if n.endswith(".py"))
 
 
 def show(e):
@@ -160,17 +161,19 @@ def user(messages, text):
 
 class Repair:
     def __init__(self, rack, model, tests, clean, tell):
-        """`clean` is a machine that the AI never touches."""
-        self.rack, self.model, self.tests, self.clean, self.tell = rack, model, tests, clean, tell
+        """`tests` has the data of the tests too. `clean` is a machine that the AI never touches."""
+        self.rack, self.model, self.clean, self.tell = rack, model, clean, tell
+        # Python would load a package or a compiled module of the same name instead of a test.
+        names = " ".join(shlex.quote(n) for n in tests)
+        clear = f'cd /work && for t in {names}; do n="${{t%.py}}"; rm -rf "$t" "$n".pyc "$n".so "$n".*.so "$n"/__init__.*; done'
+        self.restore = [clear, *put(tests)]
+        self.check = checker(tests)
 
     def judge(self, attempts):
         """Puts the tests back and runs them. Gives what they printed."""
         last = {}
         ready = attempts
-        # Python would load a package or a compiled module of the same name instead of a test.
-        names = " ".join(shlex.quote(n.removesuffix(".py")) for n in self.tests)
-        clear = f'cd /work && for n in {names}; do rm -rf "$n".py "$n".pyc "$n".so "$n".*.so "$n"/__init__.*; done'
-        for command in [clear, *put(self.tests), checker(self.tests)]:
+        for command in [*self.restore, self.check]:
             ended = self.rack.order("run", [a.machine for a in ready], [command] * len(ready))["ended"] if ready else []
             for a, e in zip(ready, ended):
                 last[a.machine] = e
@@ -185,11 +188,12 @@ class Repair:
         copy, clean = (self.rack.order("fork", [m], count=1)["machines"][0] for m in (a.machine, self.clean))
         judged = Attempt(clean, [])
         try:
-            program = archive(self.rack, copy)
-            for command in [*put({"work.tar.gz": program}, "/tmp/new"), UNPACK]:
+            for command in [*put({"work.tar.gz": archive(self.rack, copy)}, "/tmp/new"), UNPACK, *self.restore]:
                 e = self.rack.order("run", [clean], [command])["ended"][0]
                 if e["error"] or e["code"] != 0 or e["late"]:
                     raise Unfit(f"/work could not be copied: {e['error'] or show(e)}")
+            # With the right tests, and before anything the AI wrote has run here.
+            program = archive(self.rack, clean)
             why = show(self.judge([judged])[0])
             if judged.passed:
                 a.program = program
@@ -295,10 +299,17 @@ def main():
     sys.exit(repair(o, Anthropic(key, o.model)))
 
 
+def save(data, path):
+    """Writes a new file and moves it to `path`, so that a link there is replaced and not followed."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(data)
+    os.replace(f.name, path)
+
+
 def repair(o, model):
     files = {f.name: f.read_bytes() for f in sorted(o.task.iterdir()) if f.is_file() and f.name != "TASK.md"}
     tests = {n: d for n, d in files.items() if n.startswith("test_")}
-    if not tests:
+    if not any(n.endswith(".py") for n in tests):
         sys.exit("the task has no test_*.py")
 
     def tell(what, **more):
@@ -316,7 +327,7 @@ def repair(o, model):
         if won is None:
             tell("end", winner=None)
             return 1
-        o.save.write_bytes(won.program)
+        save(won.program, o.save)
         tell("end", winner=won.machine, approach=won.approach, saved=str(o.save))
         return 0
     finally:
