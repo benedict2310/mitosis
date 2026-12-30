@@ -1,17 +1,51 @@
 #!/usr/bin/env python3
 """Shows a run of agent/repair.py in the browser, while it goes on or afterwards."""
 import argparse
+import contextlib
 import http.server
 import pathlib
 import secrets
+import socket
+import sys
+import threading
 import time
 import urllib.parse
 
 PAGE = pathlib.Path(__file__).with_name("wall.html")
 MOST = 1 << 20  # bytes of the run in one answer, and so of one event. Those of agent/repair.py are far smaller
+CALLERS = 64  # connections at once. The page needs one
+
+
+class Server(http.server.ThreadingHTTPServer):
+    """Closes the oldest connection when there are too many, so that callers who never finish cannot keep others out."""
+    request_queue_size = 128  # with the usual 5, a crowd makes others wait seconds to connect
+
+    def __init__(self, *args):
+        self.callers, self.lock = {}, threading.Lock()  # oldest first
+        super().__init__(*args)
+
+    def process_request(self, request, address):
+        with self.lock:
+            if len(self.callers) >= CALLERS:
+                oldest = next(iter(self.callers))
+                del self.callers[oldest]
+                with contextlib.suppress(OSError):  # it may have left already
+                    oldest.shutdown(socket.SHUT_RDWR)
+            self.callers[request] = True
+        super().process_request(request, address)
+
+    def shutdown_request(self, request):
+        with self.lock:
+            self.callers.pop(request, None)
+        super().shutdown_request(request)
+
+    def handle_error(self, request, address):
+        if not isinstance(sys.exception(), ConnectionError):  # callers may leave at any time
+            super().handle_error(request, address)
 
 
 class Wall(http.server.BaseHTTPRequestHandler):
+    timeout = 10  # seconds without a byte from the caller
     run: pathlib.Path
     # Part of every address. Without it, other accounts on this computer and other sites in the browser could read the run.
     key: str
@@ -80,7 +114,7 @@ def main():
     o = p.parse_args()
     Wall.run = o.run
     Wall.key = secrets.token_urlsafe(16)
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", o.port), Wall)
+    server = Server(("127.0.0.1", o.port), Wall)
     print(f"http://127.0.0.1:{server.server_port}/{Wall.key}/ shows the run. With ?replay=10 at the end, it plays again at 10 times the speed", flush=True)
     try:
         server.serve_forever()

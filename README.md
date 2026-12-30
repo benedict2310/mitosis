@@ -6,6 +6,9 @@ Mitosis freezes a running machine, with its files, memory and programs, and fork
 
 *A real run with Claude Sonnet 5.6. The AI was stuck after 8 commands, so its Linux machine was forked into 20 copies, each with a different approach. Copy 4 solved it, 7 minutes 41 seconds after the start, on one 8-core computer.*
 
+> [!WARNING]
+> Mitosis is an experiment. Do not use it in production, or to run programs or tasks that you do not trust. Traffic between nodes is not encrypted.
+
 It does this with two kinds of machine:
 
 | | Linux | [BloodOS](https://github.com/x-ryoppippi/bloodos) |
@@ -238,3 +241,7 @@ blood test && blood check && blood lint
 ```
 
 Use trusted guests only. Blood is early pre-alpha, and we do not claim that a hostile guest is contained.
+
+## Licence
+
+Mitosis is under the [MIT licence](LICENSE). The BloodOS interpreter in `vendor/bloodos` has [its own](vendor/bloodos/LICENSE), also MIT.

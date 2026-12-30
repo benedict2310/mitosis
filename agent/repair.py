@@ -6,6 +6,7 @@ The AI runs outside the machines, which have no network. ANTHROPIC_API_KEY never
 import argparse
 import base64
 import concurrent.futures
+import errno
 import json
 import os
 import pathlib
@@ -316,8 +317,19 @@ def save(data, path):
     os.replace(f.name, path)
 
 
+def read(path):
+    """The bytes of a file of the task. What is read goes to the model, so a link could give away a file from elsewhere."""
+    try:
+        with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW)) as f:
+            return f.read()
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            sys.exit(f"{path} is a link. A task has to hold the files themselves")
+        raise
+
+
 def repair(o, model):
-    files = {f.name: f.read_bytes() for f in sorted(o.task.iterdir()) if f.is_file() and f.name != "TASK.md"}
+    files = {f.name: read(f) for f in sorted(o.task.iterdir()) if (f.is_symlink() or f.is_file()) and f.name != "TASK.md"}
     tests = {n: d for n, d in files.items() if n.startswith("test_")}
     if not any(n.endswith(".py") for n in tests):
         sys.exit("the task has no test_*.py")
@@ -329,7 +341,7 @@ def repair(o, model):
         sys.stdout.write(json.dumps({"event": what, "at": round(time.monotonic() - begun, 2), **more}) + "\n")
         sys.stdout.flush()
 
-    task = (o.task / "TASK.md").read_text()
+    task = read(o.task / "TASK.md").decode()
     tell("begin", task=task, alone=o.alone, copies=o.copies, steps=o.steps)
 
     rack = None
