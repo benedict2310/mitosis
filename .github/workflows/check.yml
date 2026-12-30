@@ -50,3 +50,4 @@ jobs:
       - run: ./scripts/check_doom_nodes.py ./build/linux
       - run: ./scripts/build_shell.sh
       - run: ./scripts/check_shell.py ./build/linux
+      - run: ./scripts/check_rack.py ./build/linux

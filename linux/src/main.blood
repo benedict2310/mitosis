@@ -22,6 +22,11 @@ priv enum Cli {
         @cli.Command(value_name: "FILE", help: "shell script to run next in the copy of the first command that worked") then: Option<str>,
         @cli.Command(default: "30", value_name: "S", help: "seconds that each command may take") seconds: u32,
     },
+    @cli.Command(help: "Boot a Linux machine and take orders to run commands in it and fork it, as JSON on standard input")
+    Rack {
+        @cli.Command(help: "uncompressed x86-64 Linux kernel") kernel: str,
+        @cli.Command(help: "root file system with a shell, from scripts/build_shell.sh") initrd: str,
+    },
     @cli.Command(help: "Play futures for a game on another computer")
     Node {
         @cli.Command(value_name: "ADDR", help: "address to listen on") listen: str,
@@ -168,6 +173,7 @@ priv fn start(c: Cli) -> u8
         }
         .Try { kernel, initrd, setup, each, then, seconds } =>
             try_each(Trial { kernel: kernel.clone(), initrd: initrd.clone(), setup: setup.clone(), each: each.clone(), then: then.clone(), seconds })?
+        .Rack { kernel, initrd } => { serve_rack(std.sys.Fs.read(kernel)?[..], std.sys.Fs.read(initrd)?[..])?; 0 }
         .Node { listen, token_file } => { serve_node(listen, token_file)?; 0 }
     }
 }
