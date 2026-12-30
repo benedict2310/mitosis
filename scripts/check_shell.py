@@ -74,7 +74,7 @@ def main():
         if not re.fullmatch(expected, end):
             bad = True
             print(f"{command!r}: expected {expected!r}, got {end[-300:]!r}")
-    if not re.search(r"^7 of 12 commands worked", done.stdout, flags=re.M):
+    if not re.search(r"^8 of 13 commands worked", done.stdout, flags=re.M):
         bad = True
     if not done.stdout.endswith("\nwent on in 1: exit 0: after\n115\n"):
         bad = True
