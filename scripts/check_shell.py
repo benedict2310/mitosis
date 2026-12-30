@@ -75,7 +75,8 @@ def main():
     if "0 exit 0: hi" not in run(linux, "umount /proc", ["echo hi"]).stdout:
         bad = True
         print("a machine without /proc lost its output")
-    if run(linux, "exit 4", ["true"]).returncode != 1 or run(linux, "true", ["false"]).returncode != 1:
+    if run(linux, "exit 4", ["true"]).returncode != 1 or run(linux, "reboot -f", ["true"]).returncode != 1 or \
+            run(linux, "true", ["false"]).returncode != 1:
         bad = True
         print("a failed setup, or no command that worked, has to exit with 1")
     if run(linux, "true", ["false", "true"], files=8).returncode != 2:
