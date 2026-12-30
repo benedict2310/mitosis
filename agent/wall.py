@@ -8,7 +8,7 @@ import time
 import urllib.parse
 
 PAGE = pathlib.Path(__file__).with_name("wall.html")
-MOST = 1 << 20  # bytes of the run in one answer
+MOST = 1 << 20  # bytes of the run in one answer, and so of one event. Those of agent/repair.py are far smaller
 
 
 class Wall(http.server.BaseHTTPRequestHandler):
@@ -28,23 +28,25 @@ class Wall(http.server.BaseHTTPRequestHandler):
             self.answer(200, "text/html; charset=utf-8", PAGE.read_bytes())
         elif page == "run":
             at = urllib.parse.parse_qs(url.query).get("from", ["0"])[0]
-            if at.isdecimal() and len(at) < 16:
-                self.answer(200, "application/x-ndjson", self.lines(int(at)), {"X-Age": str(self.age())})
-            else:
+            if not (at.isdecimal() and len(at) < 16):
                 self.answer(400, "text/plain", b"from has to be a number\n")
+            elif (lines := self.lines(int(at))) is None:
+                self.answer(413, "text/plain", b"an event of the run is too long to show\n")
+            else:
+                self.answer(200, "application/x-ndjson", lines, {"X-Age": str(self.age())})
         else:
             self.answer(404, "text/plain", b"not found\n")
 
     def lines(self, at):
-        """The whole lines of the run from byte `at` on."""
+        """The whole lines of the run from byte `at` on, or None if the first is too long."""
         try:
             with self.run.open("rb") as f:
                 f.seek(at)
                 data = f.read(MOST)
-                if b"\n" not in data:
-                    data += f.readline()
         except FileNotFoundError:
             return b""
+        if len(data) == MOST and b"\n" not in data:
+            return None
         return data[:data.rfind(b"\n") + 1]
 
     def age(self):

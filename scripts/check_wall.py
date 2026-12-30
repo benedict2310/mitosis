@@ -36,10 +36,14 @@ def check(run, url):
     assert get("run?from=0") == b"", "the run is not there yet"
     run.write_bytes(b'{"a": 1}\n{"b"')
     assert get("run?from=0") == b'{"a": 1}\n', "half a line was given out"
-    long = b'{"b": "' + b"x" * (3 << 20) + b'"}\n'
+    long = b'{"b": "' + b"x" * (1 << 19) + b'"}\n'
     run.write_bytes(b'{"a": 1}\n' + long + b'{"c": 3}\n')
-    assert get("run?from=9") == long
+    assert get("run?from=9") == long + b'{"c": 3}\n'
     assert get(f"run?from={9 + len(long)}") == b'{"c": 3}\n'
+    run.write_bytes(b'{"a": 1}\n' + b"x" * (2 << 20) + b"\n")
+    assert get("run?from=0") == b'{"a": 1}\n'
+    assert code("run?from=9") == 413, "a line without a limit was read"
+    run.write_bytes(b'{"a": 1}\n')
     assert [code(p) for p in ("run?from=-1", "run?from=x", "wall.py", "../README.md")] == [400, 400, 404, 404]
     server, key = url.rstrip("/").rsplit("/", 1)
     assert len(key) > 20

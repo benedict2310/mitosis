@@ -159,6 +159,7 @@ async function follow() {
     const start = at;
     try {
       const r = await fetch('run?from=' + at);
+      if (r.status === 413) return say('An event of the run is too long to show', 'death');
       if (r.ok) {
         const data = await r.arrayBuffer();
         at += data.byteLength;
