@@ -226,13 +226,13 @@ class Repair:
         alive = []
         for (a, uses), e in zip(calls, ended):
             a.lost = bool(e["error"])
-            self.tell("command", machine=a.machine, command=uses[0]["input"].get("command", ""), code=e["code"], late=e["late"], output=e["output"][-SHOWN:], lost=a.lost)
+            self.tell("command", machine=a.machine, command=uses[0]["input"].get("command", ""), code=e["code"], late=e["late"], output=e["output"][-SHOWN:], lost=a.lost, error=e["error"])
             if not a.lost:
                 alive.append((a, uses, e))
         if not alive:
             return
         for (a, uses, e), t in zip(alive, self.judge([a for a, _, _ in alive])):
-            self.tell("tests", machine=a.machine, passed=a.passed, lost=a.lost)
+            self.tell("tests", machine=a.machine, passed=a.passed, lost=a.lost, output=show(t))
             results = [{"type": "tool_result", "tool_use_id": u["id"], "content": "Not run: use one command each time."} for u in uses]
             results[0]["content"] = f"{show(e)}\n\nTests:\n{show(t)}"
             if a.passed and not any(b.program for b in attempts):
@@ -319,9 +319,10 @@ def repair(o, model):
     task = (o.task / "TASK.md").read_text()
     tell("begin", task=task, alone=o.alone, copies=o.copies, steps=o.steps)
 
-    o.save.parent.mkdir(parents=True, exist_ok=True)
-    rack = Rack(o.linux, o.kernel, o.initrd)
+    rack = None
     try:
+        o.save.parent.mkdir(parents=True, exist_ok=True)
+        rack = Rack(o.linux, o.kernel, o.initrd)
         clean = rack.order("fork", [rack.first], count=1)["machines"][0]
         for command in put(files):
             e = rack.order("run", [rack.first], [command])["ended"][0]
@@ -338,7 +339,8 @@ def repair(o, model):
         tell("end", winner=None, error=str(e))
         raise
     finally:
-        rack.close()
+        if rack:
+            rack.close()
 
 
 if __name__ == "__main__":

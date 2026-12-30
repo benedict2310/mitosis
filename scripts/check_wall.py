@@ -21,13 +21,13 @@ def main():
 
 
 def check(run, url):
-    def get(path):
-        with urllib.request.urlopen(url + path, timeout=10) as r:
+    def get(path, **headers):
+        with urllib.request.urlopen(urllib.request.Request(url + path, headers=headers), timeout=10) as r:
             return r.read()
 
-    def code(path):
+    def code(path, **headers):
         try:
-            get(path)
+            get(path, **headers)
             return 200
         except urllib.error.HTTPError as e:
             return e.code
@@ -41,6 +41,7 @@ def check(run, url):
     assert get("run?from=9") == long
     assert get(f"run?from={9 + len(long)}") == b'{"c": 3}\n'
     assert [code(p) for p in ("run?from=-1", "run?from=x", "wall.py", "../README.md")] == [400, 400, 404, 404]
+    assert [code("run", Host=h) for h in ("localhost:1", "evil.example", "evil.example:7080")] == [200, 403, 403]
 
 
 main()

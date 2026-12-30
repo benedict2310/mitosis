@@ -81,13 +81,14 @@ function add(id, name, plan, where) {
 }
 function set(m, state) { m.now = state; m.tile.className = 'tile ' + state; m.state.textContent = STATES[state]; }
 const entry = ([kind, text]) => el('pre', kind, text);
-function write(m, kind, text) {
+function write(m, kind, text, tile = true) {
   if (!text) return;
   m.log.push([kind, text]);
+  if (shown === m) $('log').append(entry([kind, text]));
+  if (!tile) return;
   // Only the last lines fit in a tile, and too much text would slow the page down.
   m.tail = (m.tail + '\n\n' + text.trim()).slice(-(m.id ? 1500 : 6000));
   m.text.textContent = m.tail.trimStart();
-  if (shown === m) $('log').append(entry([kind, text]));
 }
 function say(text, name = '') { $('say').textContent = text; $('say').className = name; }
 
@@ -119,12 +120,12 @@ function take(e) {
     case 'run': for (const id of e.machines) set(machines.get(id), 'running'); break;
     case 'command':
       commands++;
-      write(m, 'out', (e.output + (e.late ? '\n[out of time]' : '')).trim());
+      write(m, 'out', (e.output + (e.late ? '\n[out of time]' : e.lost ? '\n[' + e.error + ']' : '')).trim());
       if (e.lost) set(m, 'down');
       break;
     case 'tests':
       set(m, e.lost ? 'down' : e.passed ? 'passed' : 'thinking');
-      if (e.passed) write(m, 'good', 'The tests pass.');
+      write(m, e.passed ? 'good' : 'out', e.passed ? 'The tests pass.' : 'The tests fail:\n' + e.output, e.passed);
       break;
     case 'clean':
       write(m, e.passed ? 'good' : 'out', e.passed ? 'They pass in a clean machine too.' : 'They fail in a clean machine:\n' + e.output);
