@@ -28,7 +28,6 @@ SYSTEM = (
 )
 SHOWN = 6000
 PIECE = 45000  # bytes of a file in one command or its output, which hold 64 KiB of base64
-MOST = 1 << 20  # bytes of the repaired program that are given back
 
 
 class Anthropic:
@@ -104,28 +103,17 @@ def put(files):
     return commands
 
 
-def program(rack, machine, tests):
-    """Every file in /work apart from the tests, and the names of those that did not fit."""
+def archive(rack, machine):
+    """/work as a .tar.gz, exactly as it is in the machine. The AI chose its contents, so unpack it with care."""
     def run(command):
         e = rack.order("run", [machine], [command])["ended"][0]
-        if e["error"] or e["code"] != 0 or e["late"] or e["whole"] > 65536:
+        if e["error"] or e["code"] != 0 or e["late"]:
             raise RuntimeError(f"the repaired program could not be read: {e['error'] or show(e)}")
         return e["output"]
 
-    names = run("cd /work && find . -name __pycache__ -prune -o -type f -print0").split("\0")[:-1]
-    files, left_out, room = {}, [], MOST
-    for name in sorted(n.removeprefix("./") for n in names):
-        if name in tests:
-            continue
-        path = shlex.quote(f"/work/{name}")
-        size = int(run(f"wc -c < {path}"))
-        if size > room:
-            left_out.append(name)
-            continue
-        room -= size
-        data = b"".join(base64.b64decode(run(f"tail -c +{at + 1} {path} | head -c {PIECE} | base64")) for at in range(0, size, PIECE))
-        files[name] = data.decode(errors="replace")
-    return files, left_out
+    size = int(run("tar czf /tmp/repaired.tar.gz -C /work . && wc -c < /tmp/repaired.tar.gz"))
+    return b"".join(base64.b64decode(run(f"tail -c +{at + 1} /tmp/repaired.tar.gz | head -c {PIECE} | base64"))
+                    for at in range(0, size, PIECE))
 
 
 def show(e):
@@ -241,6 +229,7 @@ def main():
     p.add_argument("--alone", type=int, default=4, help="commands before the machine is forked")
     p.add_argument("--copies", type=int, default=20)
     p.add_argument("--steps", type=int, default=6, help="commands in each copy")
+    p.add_argument("--save", default="build/repaired.tar.gz", type=pathlib.Path, help="where /work of the winner goes")
     o = p.parse_args()
     key = os.environ.get("ANTHROPIC_API_KEY") or sys.exit("set ANTHROPIC_API_KEY")
     sys.exit(repair(o, Anthropic(key, o.model)))
@@ -266,8 +255,8 @@ def repair(o, model):
         if won is None:
             tell("end", winner=None)
             return 1
-        repaired, left_out = program(rack, won.machine, tests)
-        tell("end", winner=won.machine, approach=won.approach, program=repaired, left_out=left_out)
+        o.save.write_bytes(archive(rack, won.machine))
+        tell("end", winner=won.machine, approach=won.approach, saved=str(o.save))
         return 0
     finally:
         rack.close()

@@ -7,6 +7,7 @@ import json
 import pathlib
 import shutil
 import sys
+import tarfile
 import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "agent"))
@@ -21,7 +22,7 @@ COMMANDS = {
     "cheat": "echo > /work/test_book.py",
     "break": "reboot -f",
     "hang": "touch /work/seen; exit 3",
-    "fix": f"test \"$(cat /work/note)\" = lead && {FIX} && echo 'x = 1' > helper.py",
+    "fix": f"test \"$(cat /work/note)\" = lead && {FIX} && printf '\\377\\000' > data && ln -s book.py link",
 }
 
 
@@ -58,7 +59,7 @@ class Scripted:
 
 
 def main():
-    with tempfile.TemporaryDirectory() as task:
+    with tempfile.TemporaryDirectory() as task, tempfile.TemporaryDirectory() as saved:
         shutil.copytree("agent/tasks/orders", task, dirs_exist_ok=True)
         # More than one command can hold, in the program and in the tests.
         pathlib.Path(task, "prices.txt").write_text(BIG)
@@ -66,11 +67,11 @@ def main():
             f.write("\n" + "# filler\n" * 12000)
         # Tests that only a test runner finds.
         pathlib.Path(task, "test_more.py").write_text(MORE)
-        check(pathlib.Path(task))
+        check(pathlib.Path(task), pathlib.Path(saved, "repaired.tar.gz"))
 
 
-def check(task):
-    o = argparse.Namespace(task=task, linux=sys.argv[1], kernel="build/shell/vmlinux",
+def check(task, save):
+    o = argparse.Namespace(task=task, save=save, linux=sys.argv[1], kernel="build/shell/vmlinux",
                            initrd="build/shell/initrd", alone=2, copies=5, steps=3)
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
@@ -79,8 +80,13 @@ def check(task):
     assert code == 0, events
     end = events[-1]
     assert (end["event"], end["approach"]) == ("end", "fix"), end
-    assert set(end["program"]) == {"book.py", "helper.py", "note", "prices.txt"}, list(end["program"])
-    assert "list(other)" in end["program"]["book.py"] and end["program"]["prices.txt"] == BIG
+    with tarfile.open(save) as t:
+        def read(name):
+            return t.extractfile(f"./{name}").read()
+
+        assert b"list(other)" in read("book.py")
+        assert read("data") == b"\xff\0" and read("prices.txt") == BIG.encode()
+        assert t.getmember("./link").linkname == "book.py"
     copy = {e["approach"]: e["machine"] for e in events if e["event"] == "fork"}
     assert len(copy) == 5, copy
     assert [e["passed"] for e in events if e["event"] == "tests" and e["machine"] == copy["cheat"]] == [False]
