@@ -38,6 +38,10 @@ class Anthropic:
         self.key, self.model = key, model
 
     def reply(self, messages, tools):
+        # The copies share all that came before the fork, so the API is asked to keep what it has read.
+        *before, last = messages
+        *parts, end = last["content"]
+        messages = before + [{**last, "content": parts + [{**end, "cache_control": {"type": "ephemeral"}}]}]
         body = {"model": self.model, "max_tokens": 4096, "system": SYSTEM, "messages": messages, "tools": [RUN]}
         if not tools:
             body["tool_choice"] = {"type": "none"}
