@@ -7,6 +7,9 @@ priv const SHELL_MAGIC: u32 = 0x4c4c4853
 /// What the guest may take beyond a command's own limit, to boot or to end it.
 priv const GRACE_MS: u32 = 10000
 
+/// Where `desk` holds new random bytes. Without them, every copy of a machine would make the same keys.
+priv const SEED: u64 = 160
+
 /// How a command ended. `output` holds the last `TEXT` bytes of the `whole` that it printed.
 pub struct Outcome { pub code: i32, pub late: bool, pub output: Vec<u8>, pub whole: u32 }
 
@@ -63,6 +66,9 @@ pub fn Shell.run(mut s: Shell, command: str, ms: u32) -> Outcome needs { Kvm } f
     }
     s.m.put_u32(s.desk + 4, bytes.len().to_u32())?
     s.m.put_u32(s.desk + 8, ms)?
+    let seed: [u8; 32] = [0; 32]
+    if Kvm.random(mut seed) == 0 { fail .Refused }
+    s.m.write(s.desk + SEED, seed)?
     s.m.set_state(s.state[..])?
     s.m.limit(ms + GRACE_MS)
     while s.m.run()?.port != FRAME_PORT {}

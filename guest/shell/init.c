@@ -4,6 +4,8 @@
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <linux/capability.h>
+#include <linux/random.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -11,8 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/io.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -34,6 +38,7 @@ struct desk {
     uint32_t whole;  /* length of all its output */
     uint32_t unused[2];
     uint64_t pages[TEXT_PAGES]; /* physical pages of the text */
+    uint8_t seed[32]; /* new random bytes from the host with each command */
 };
 
 static uint64_t physical_page(const void *p) {
@@ -56,6 +61,37 @@ static int64_t now_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* Rights that commands do not get. With them, one could talk to the host itself or change this program or the kernel, and so fake its result. */
+static const int KEPT[] = {CAP_SYS_RAWIO, CAP_SYS_MODULE, CAP_SYS_PTRACE, CAP_SYS_ADMIN, CAP_PERFMON, CAP_BPF, CAP_CHECKPOINT_RESTORE};
+#define KEPTS (sizeof KEPT / sizeof *KEPT)
+
+static int put(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    int ok = fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text);
+    if (fd >= 0) close(fd);
+    return ok;
+}
+
+/* Closes the ways around KEPT: programs that the kernel starts for a command, and another kernel. */
+static int guard(void) {
+    uint64_t left = ~0ull;
+    for (size_t i = 0; i < KEPTS; i++) left &= ~(1ull << KEPT[i]);
+    char text[32];
+    snprintf(text, sizeof text, "%u %u", (uint32_t)left, (uint32_t)(left >> 32));
+    return put("/proc/sys/kernel/usermodehelper/bset", text) && put("/proc/sys/kernel/kexec_load_disabled", "1");
+}
+
+static int random_device; /* opened before a command can replace it */
+
+/* All copies of a machine have the same random state, and would make the same keys. */
+static void reseed(struct desk *desk) {
+    struct { int bits, size; uint8_t seed[32]; } more = {.bits = 256, .size = 32}; /* as struct rand_pool_info */
+    memcpy(more.seed, desk->seed, 32);
+    if (ioctl(random_device, RNDADDENTROPY, &more) != 0 || ioctl(random_device, RNDRESEEDCRNG) != 0) _exit(1);
+    explicit_bzero(&more, sizeof more);
+    explicit_bzero(desk->seed, 32);
 }
 
 static int output[2];
@@ -86,6 +122,8 @@ static void run(struct desk *desk, char *text) {
     if (pid == 0) {
         setsid();
         iopl(0); /* only this program talks to the host */
+        for (size_t i = 0; i < KEPTS; i++)
+            if (prctl(PR_CAPBSET_DROP, KEPT[i], 0, 0, 0) != 0) _exit(126);
         sigset_t none;
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
@@ -93,7 +131,7 @@ static void run(struct desk *desk, char *text) {
         char path[32];
         snprintf(path, sizeof path, "/proc/self/fd/%d", output[1]);
         int out = open(path, O_WRONLY);
-        if (out < 0) out = output[1]; /* a command has unmounted /proc */
+        if (out < 0) _exit(126);
         dup2(out, 1);
         dup2(out, 2);
         if (out > 2) close(out);
@@ -163,12 +201,15 @@ int main(void) {
     char *text = shared(TEXT);
     for (int i = 0; i < TEXT_PAGES; i++) desk->pages[i] = physical_page(text + i * PAGE);
     desk->magic = 0x4c4c4853;
+    random_device = open("/dev/urandom", O_RDWR | O_CLOEXEC);
+    if (random_device < 0 || !guard()) return 1;
     if (iopl(3) != 0) return 1;
     outl((uint32_t)physical_page(desk), PORT_DESK);
     for (;;) {
         __asm__ volatile("" ::: "memory");
         outl(desk->len, PORT_DONE); /* the host stops this machine here, and changes what `desk` holds */
         __asm__ volatile("" ::: "memory");
+        reseed(desk);
         run(desk, text);
     }
 }

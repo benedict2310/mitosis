@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -454,4 +455,8 @@ void linux_close(int32_t fd) {
     if (fstat(fd, &info) == 0)
         while ((v = reuse(info.st_ino))) destroy(v);
     close(fd);
+}
+
+uint32_t linux_random(uint8_t *out, size_t len) {
+    return getrandom(out, len, 0) == (ssize_t)len;
 }

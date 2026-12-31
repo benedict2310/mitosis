@@ -19,6 +19,7 @@ pub shareable extern service Kvm {
     fn load(vm: u64, bytes: [u8]) -> u32 = "linux_load"
     fn freeze(vm: u64) -> i32 = "linux_freeze"
     fn close(fd: i32) = "linux_close"
+    fn random(mut out: [u8]) -> u32 = "linux_random"
 }
 
 @derive(Copy, Eq, Show)
