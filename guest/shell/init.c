@@ -7,6 +7,7 @@
 #include <linux/capability.h>
 #include <linux/random.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -92,6 +93,12 @@ static void reseed(struct desk *desk) {
     if (ioctl(random_device, RNDADDENTROPY, &more) != 0 || ioctl(random_device, RNDRESEEDCRNG) != 0) _exit(1);
     explicit_bzero(&more, sizeof more);
     explicit_bzero(desk->seed, 32);
+}
+
+/* Whether programs in the background have to wait for this one, on the machine's only processor. */
+static void alone(int yes) {
+    struct sched_param how = {.sched_priority = yes ? 99 : 0};
+    if (sched_setscheduler(0, yes ? SCHED_FIFO : SCHED_OTHER, &how) != 0) _exit(1);
 }
 
 static int output[2];
@@ -206,10 +213,12 @@ int main(void) {
     if (iopl(3) != 0) return 1;
     outl((uint32_t)physical_page(desk), PORT_DESK);
     for (;;) {
+        alone(1); /* until this copy has random numbers of its own */
         __asm__ volatile("" ::: "memory");
         outl(desk->len, PORT_DONE); /* the host stops this machine here, and changes what `desk` holds */
         __asm__ volatile("" ::: "memory");
         reseed(desk);
+        alone(0);
         run(desk, text);
     }
 }
