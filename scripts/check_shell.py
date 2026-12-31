@@ -83,9 +83,9 @@ def main():
     if "\n200 of 200 commands worked" not in many or "\nwent on in 0: " not in many:
         bad = True
         print("copies that worked kept later ones from starting, or a later one was chosen")
-    if "0 exit 0: hi" not in run(linux, "umount /proc", ["echo hi"], "true").stdout:
+    if "0 exit 0: hi" not in run(linux, "! umount /proc", ["echo hi"], "true").stdout:
         bad = True
-        print("a machine without /proc lost its output")
+        print("a command could take /proc away, which the machine needs for the output of others")
     if run(linux, "exit 4", ["true"], "true").returncode != 1 or run(linux, "reboot -f", ["true"], "true").returncode != 1 or \
             run(linux, "true", ["false"], "true").returncode != 1:
         bad = True

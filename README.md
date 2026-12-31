@@ -57,7 +57,7 @@ It drives `linux rack`, which runs commands in machines and forks them by JSON o
 
 ## Try commands in copies of one machine
 
-This is the same without an AI: you write the commands. The machine has BusyBox and Python, and no network.
+This is the same without an AI: you write the commands. The machine has BusyBox and Python, and no network. Commands run as root, but without the rights to mount file systems, trace the first program or reach the hardware, so none can fake its exit code. The system's random numbers differ in each copy. A program that chose its own secrets or seed before the fork has the same ones in every copy.
 
 ```sh
 ./scripts/build_shell.sh
