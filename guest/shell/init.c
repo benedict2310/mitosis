@@ -200,7 +200,7 @@ int main(void) {
     struct desk *desk = shared(PAGE);
     char *text = shared(TEXT);
     for (int i = 0; i < TEXT_PAGES; i++) desk->pages[i] = physical_page(text + i * PAGE);
-    desk->magic = 0x4c4c4853;
+    desk->magic = 0x324c4853;
     random_device = open("/dev/urandom", O_RDWR | O_CLOEXEC);
     if (random_device < 0 || !guard()) return 1;
     if (iopl(3) != 0) return 1;

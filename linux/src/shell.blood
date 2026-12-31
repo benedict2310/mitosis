@@ -3,7 +3,7 @@ namespace linux
 /// The longest command, and how much of an output is kept.
 pub const TEXT: u64 = 16 * PAGE
 
-priv const SHELL_MAGIC: u32 = 0x4c4c4853
+priv const SHELL_MAGIC: u32 = 0x324c4853
 /// What the guest may take beyond a command's own limit, to boot or to end it.
 priv const GRACE_MS: u32 = 10000
 
